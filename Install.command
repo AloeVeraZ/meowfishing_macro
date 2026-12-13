@@ -32,7 +32,7 @@ esac
 
 src="$(cd "$(dirname "$0")" && pwd -P)"
 files=(Meowfishing.pyw shorelines.npz mac_backend.py requirements-mac.txt
-       Meowfishing.icns Meowfishing.png)
+       Meowfishing.icns Meowfishing.png sale_replay.html)
 for f in "${files[@]}"; do
     [[ -f "$src/$f" ]] || fail "Missing $f. Extract the entire project folder first."
 done
@@ -115,8 +115,8 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key><string>Meowfishing</string>
   <key>CFBundleIconFile</key><string>Meowfishing.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>2</string>
-  <key>CFBundleShortVersionString</key><string>1.1.0</string>
+  <key>CFBundleVersion</key><string>3</string>
+  <key>CFBundleShortVersionString</key><string>1.2.0</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>

@@ -40,7 +40,11 @@ jobs:
           }
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $runtime = Get-ChildItem "$env:LOCALAPPDATA\Programs\MeowfishingMacro\build-*\python\python.exe" | Select-Object -First 1
+          $viewer = Join-Path $runtime.Directory.Parent.FullName 'sale_replay.html'
+          if ((Get-FileHash $viewer).Hash -ne (Get-FileHash sale_replay.html).Hash) {throw 'Replay viewer mismatch'}
           & $runtime.FullName -I -B tests/smoke.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $runtime.FullName -I -B tests/test_shop.py
       - name: Install for macOS
         if: runner.os == 'macOS'
         run: |
@@ -54,4 +58,6 @@ jobs:
           res="$HOME/Applications/Meowfishing Macro.app/Contents/Resources"
           export TCL_LIBRARY="$res/python/lib/tcl9.0"
           export TK_LIBRARY="$res/python/lib/tk9.0"
+          cmp sale_replay.html "$res/sale_replay.html"
           "$res/python/bin/python3.12" -I -B tests/smoke.py
+          "$res/python/bin/python3.12" -I -B tests/test_shop.py

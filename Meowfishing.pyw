@@ -215,11 +215,32 @@ def float_pixels(rgb):
     return orange | tan
 
 
+def player_list_box(rgb):
+    """Detect the cream leaderboard by its actual edges. It may be collapsed."""
+    h, w = rgb.shape[:2]
+    left = round(w * .63)
+    r, g, b = rgb[:round(h * .56):4, left::4].transpose(2, 0, 1)
+    paper = (r > 220) & (g > 203) & (b > 163)
+    joined = ndimage.binary_closing(paper, np.ones((4, 3), bool))
+    for rows, cols in ndimage.find_objects(ndimage.label(joined)[0]):
+        top, bottom = rows.start*4, rows.stop*4
+        x, right = left + cols.start*4, left + cols.stop*4
+        if (.035*h < top < .135*h and right > .94*w and .09*w < right-x < .34*w
+                and bottom-top > .06*h and paper[rows, cols].mean() > .60):
+            return x-4, top-4, right+4, bottom+4
+    return None
+
+
 def bobber_blobs(rgb):
     """Orange bobber-sized blobs, as (x, y) fractions of the window."""
     height, width = rgb.shape[:2]
     left, top, bottom = int(width * .05), int(height * .07), int(height * .8)
     orange = float_pixels(rgb[top:bottom, left:])
+    # The fish icons in the player list have the size and color of real floats.
+    leaderboard = player_list_box(rgb)
+    if leaderboard:
+        x0, y0, x1, y1 = leaderboard
+        orange[max(0, y0-top):max(0, y1-top), x0-left:x1-left] = False
     orange = ndimage.binary_closing(orange, np.ones((3, 5), dtype=bool))
     labels, _ = ndimage.label(orange, structure=np.ones((3, 3), dtype=bool))
     blobs = []
@@ -400,7 +421,7 @@ def linked_bite(rgb, anchor=None):
     return matches[0] if len(matches) == 1 else None
 
 
-def water_target(rgb):
+def water_target(rgb, *, retry=False):
     """Find an open patch of pond in an unobstructed gameplay view."""
     small = Image.fromarray(rgb).resize((160, 90), Image.Resampling.BOX)
     r, g, b = np.asarray(small, dtype=np.int16).transpose(2, 0, 1)
@@ -410,10 +431,22 @@ def water_target(rgb):
     y, x = np.indices(r.shape)
     play_area = (x >= 18) & (x < 142) & (y >= 15) & (y < 61)
     play_area &= (y < 26) | (abs(x - 80) > 13)
+    leaderboard = player_list_box(rgb)
+    if leaderboard:
+        h, w = rgb.shape[:2]
+        x0, y0, x1, y1 = leaderboard
+        play_area &= ~((x*w >= x0*160) & (x*w <= x1*160) &
+                       (y*h >= y0*90) & (y*h <= y1*90))
     # Smooth water can contain small ripples, snowflakes and crossing lines.
     shade = (r + g + b) / 3
     texture = abs(shade - ndimage.uniform_filter(shade, 3))
     surface = (pond | cave | deep) & (texture < 10) & play_area
+    if retry:
+        # Dark marsh water is much less saturated than the other shores.
+        # Only try smooth, shaded patches after a missed cast.
+        marsh = ((g > 47) & (g < 125) & (g > r + 11) & (g > b + 5) &
+                 (b > r + 1) & (g < r + 45) & (texture < 4))
+        surface |= marsh & play_area
     coverage = ndimage.uniform_filter(surface.astype(float), (7, 9))
     clear = ndimage.distance_transform_edt(coverage > .67)
     score = clear - .24 * abs(x - 80) - .1 * abs(y - 21)
@@ -675,6 +708,108 @@ def crate_prompt(rgb):
     return False
 
 
+def replay_root():
+    import os
+    if sys.platform == 'darwin':
+        base = Path.home() / 'Library' / 'Application Support'
+    else:
+        base = Path(os.environ.get('LOCALAPPDATA', Path.home() / 'AppData' / 'Local'))
+    return base / 'MeowfishingMacro' / 'Sales'
+
+
+class SaleRecording:
+    """Local shop-only replay. Failures writing diagnostics never change gameplay."""
+    def __init__(self, directory=None):
+        import uuid
+        self.start = time.monotonic()
+        self.last = -float('inf')
+        self.frames = 0
+        self.images = deque()
+        self.size = None
+        self.enabled = True
+        self.in_shop = False
+        self.data = dict(started=time.strftime('%Y-%m-%d %H:%M:%S'), status='Recording', events=[])
+        directory = directory or replay_root()
+        self.path = directory / (time.strftime('Sale-%Y%m%d-%H%M%S-') + uuid.uuid4().hex[:8])
+        try:
+            self.path.mkdir(parents=True, mode=0o700)
+            template = Path(__file__).with_name('sale_replay.html').read_bytes()
+            (self.path/'index.html').write_bytes(template)
+            (self.path/'.sale-replay').touch()
+            self._trim(directory)
+            self.note('Auto sell started')
+        except OSError:
+            self.enabled = False
+
+    def _trim(self, directory):
+        import re
+        owned = sorted((p for p in directory.glob('Sale-*') if p != self.path
+                        and re.fullmatch(r'Sale-\d{8}-\d{6}-[0-9a-f]{8}', p.name)
+                        and not p.is_symlink() and p.resolve().parent == directory.resolve()
+                        and (p/'.sale-replay').is_file()), reverse=True)
+        for folder in owned[2:]:
+            try:
+                for file in folder.iterdir():
+                    if file.name in ('.sale-replay','index.html','timeline.js','timeline.tmp') or re.fullmatch(r'\d{5}\.jpg',file.name):
+                        file.unlink()
+                folder.rmdir()
+            except OSError:
+                pass
+
+    def _save(self):
+        import json
+        temp = self.path/'timeline.tmp'
+        temp.write_text('window.sale=' + json.dumps(self.data, separators=(',',':')) + ';', encoding='utf8')
+        temp.replace(self.path/'timeline.js')
+
+    def note(self, event, point=None, frame=None):
+        if not self.enabled:
+            return
+        entry = dict(t=round(time.monotonic()-self.start,3), event=event)
+        if frame:
+            entry['frame'] = frame
+        if point is not None and self.size:
+            w, h = self.size
+            entry['point'] = [round(float(point[0])/w,5), round(float(point[1])/h,5)]
+        self.data['events'].append(entry)
+        try:
+            if not frame or self.frames % 4 == 1:
+                self._save()
+        except OSError:
+            self.enabled = False
+
+    def observe(self, rgb, force=False):
+        now = time.monotonic()
+        if not self.enabled or not self.in_shop or (not force and now-self.last < .30):
+            return
+        self.last = now
+        self.frames += 1
+        name = f'{self.frames:05d}.jpg'
+        try:
+            h,w = rgb.shape[:2]
+            self.size = w,h
+            image = Image.fromarray(rgb)
+            image.thumbnail((1280,800),Image.Resampling.BILINEAR)
+            image.save(self.path/name,quality=86)
+            self.images.append(name)
+            self.note('Shop view',frame=name)
+            # Preserve the event log even on a very long sale. Retain the latest images.
+            if len(self.images) > 240:
+                old = self.images.popleft()
+                (self.path/old).unlink(missing_ok=True)
+                for e in self.data['events']:
+                    if e.get('frame') == old:
+                        del e['frame']
+                        break
+        except (OSError,ValueError):
+            self.enabled = False
+
+    def finish(self, status):
+        self.data['status'] = status
+        self.note(status)
+        self.in_shop = False
+
+
 class FishingRun:
     def __init__(self, hwnd, aim, stop, report, diagnostics, christmas=None):
         self.hwnd = hwnd
@@ -714,7 +849,8 @@ class FishingRun:
         self.sale_progress = self.retry_sale_at = 0
         self.sale_interrupted = False
         self.stop = stop
-        self.report = report
+        self._report = report
+        self.sale_recording = None
         self.diagnostics = diagnostics
         self.held = False
         self.collect_pending = False
@@ -729,6 +865,11 @@ class FishingRun:
 
     def active(self):
         return not self.stop.is_set() and foreground() == self.hwnd and not minimized(self.hwnd)
+
+    def report(self, message):
+        if self.sale_recording:
+            self.sale_recording.note(message)
+        self._report(message)
 
     def release(self):
         if self.held:
@@ -786,8 +927,13 @@ class FishingRun:
 
     def capture(self):
         # Direct BitBlt capture: much faster than PIL ImageGrab, returns an RGB array.
+        recording = self.sale_recording
+        observe = recording and recording.in_shop and self.active()
         with ScreenCapture(bounds(self.hwnd)) as capture:
-            return np.ascontiguousarray(capture.read())
+            frame = np.ascontiguousarray(capture.read())
+        if observe and self.active():
+            recording.observe(frame)
+        return frame
 
     def save(self, rgb, name, **options):
         if self.diagnostics:
@@ -875,7 +1021,19 @@ class FishingRun:
                     self.stop.wait(3)
             self.report('Stopped' if self.stop.is_set() else 'Stopped · Roblox closed')
         except Exception as error:
-            self.report(str(error))
+            # Leave a local source location if a future UI change trips a new path.
+            import traceback
+            try:
+                directory = replay_root().parent
+                directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+                trace = traceback.extract_tb(error.__traceback__)
+                lines = [f'{Path(f.filename).name} {f.name} line {f.lineno}' for f in trace]
+                (directory/'last-error.txt').write_text(
+                    '\n'.join([time.strftime('%Y-%m-%d %H:%M:%S'), type(error).__name__, *lines]),
+                    encoding='utf8')
+            except OSError:
+                pass
+            self.report('Stopped · ' + str(error))
         finally:
             self.release()
 
@@ -901,7 +1059,8 @@ class FishingRun:
             return False
         self.route_failures = self.recovery_attempts = self.steps = 0
         self.aim = self.default_aim = target
-        self.known_spot = self.confirmed_bite = self.cast_scene = self.last_bobber = None
+        self.last_target = self.known_spot = None
+        self.confirmed_bite = self.cast_scene = self.last_bobber = None
         self.cast_luck = None
         self.pre_cast_bobbers = []
         self.arrived = True
@@ -912,6 +1071,22 @@ class FishingRun:
         """Only enter a sale between catches, never midway through a cast."""
         if self.simple or not self.auto_sell or self.sale_progress < SALE_AT:
             return False
+        recording = self.sale_recording = SaleRecording()
+        self.report('Auto sell starting · Saving local replay' if recording.enabled
+                    else 'Auto sell starting · Replay unavailable')
+        status = 'Sale interrupted'
+        try:
+            stopped = self._visit_stall()
+            if not stopped and not self.sale_interrupted:
+                status = 'Stall not found' if self.retry_sale_at else 'Sale complete'
+            return stopped
+        finally:
+            recording.finish(status)
+            self.sale_recording = None
+            if not recording.enabled:
+                self.report('Could not save local replay · Check storage')
+
+    def _visit_stall(self):
         self.sale_interrupted = True
         trip = Trip(self)
         if self.biome == 'Current spot':
@@ -928,8 +1103,13 @@ class FishingRun:
             self.stop.wait(3)
             found = trip.find_stall()
         completed = False
+        merchant = Merchant(trip)
         if found and trip.active():
-            completed = Merchant(trip).trade(dry_run=False)
+            self.sale_recording.in_shop = True
+            try:
+                completed = merchant.trade(dry_run=False)
+            finally:
+                self.sale_recording.in_shop = False
         if completed:
             self.sale_progress = self.retry_sale_at = 0
             # Favorites can remain in the bag. Don't repeat empty trips.
@@ -943,7 +1123,8 @@ class FishingRun:
             self.retry_sale_at = self.caught + 10
             self.report('Seller not found · Retrying after 10 catches')
         else:
-            self.report('Stopped · Check the shop before restarting')
+            detail = merchant.failure if found and trip.active() else None
+            self.report('Stopped · ' + (detail or 'Check the shop before restarting'))
             return True
         if not trip.active() or not trip.back_to_game():
             self.report('Stopped · Check Roblox before restarting')
@@ -1112,11 +1293,12 @@ class FishingRun:
         if self.simple:
             return False
         scene = fishing_view(frame)
-        if self.known_spot is not None and self.recovery_attempts == 1:
+        if (self.known_spot is not None and self.last_target is not None
+                and self.recovery_attempts == 1):
             if np.abs(scene - self.known_spot).mean() < 12:
                 self.aim = self.last_target
                 return False
-        target = water_target(frame)
+        target = water_target(frame, retry=True)
         if target is None:
             self.aim = self.default_aim
             self.report('Looking for open water · Retrying')
@@ -1125,7 +1307,9 @@ class FishingRun:
                 return True
             return False
         self.aim = target
-        self.last_target = None
+        # A missed charge can immediately enter recovery a second time.
+        # Invalidate the scene and its target together.
+        self.known_spot = self.last_target = None
         self.confirmed_bite = None
         self.last_bobber = None
         if (not self.approach or self.steps >= 2 or self.recovery_attempts < 2
@@ -1142,7 +1326,7 @@ class FishingRun:
             return True
         after = self.capture()
         if rod_slot(after) is True:
-            closer = water_target(after)
+            closer = water_target(after, retry=True)
             if closer and abs(closer[0]-x) < .1 and closer[1] > y+.01:
                 self.aim = closer
             else:
@@ -1342,6 +1526,8 @@ class FishingRun:
         self.last_bobber = None
         # Remember every orange blob before casting. Our bobber is the new one.
         self.pre_cast_bobbers = bobber_blobs(frame)
+        if self.aim is None:
+            self.aim = self.default_aim
         self.move(x0 + round((x1 - x0) * self.aim[0]), y0 + round((y1 - y0) * self.aim[1]))
         if self.active():
             # Roblox sometimes keeps the previous world ray after SetCursorPos.
@@ -1767,7 +1953,6 @@ _STALL_WORDS = {
     'Buy': '7e0000c60240fe6363c36336cf3f1c78100c000018000030',
     'Sell': '3c00cce600ccc030ccf87ccc0edccc03f0ccc746dffe7c7f',
     'Add all': '21980a71981e51987ed7b8fef5d8be95d8be9dd8bf8fb8ff',
-    'Add duplicates': '148010d48010fdfbfffdeb7dfdff7514d425000000000000',
     'SELLING': 'ff9397ff93df9993dcfd93fb7d93fbb993bdffffbfffff97',
     'YOURS': '9b93e7dff3fff6f39c7473fe6473f766d3fd67debf638c96',
     'Close': 'f0000fff00ffffc3ff0ffff00ffff0ffc3ffff00fff0000f',
@@ -1790,15 +1975,17 @@ def _stall_word(ink, word):
 
 def has_shop_prompt(rgb):
     h, w = rgb.shape[:2]
-    top = round(h * .47)
-    patch = rgb[top:round(h * .91)]
+    # Leave room for the event timer above the hotbar. Verify the key,
+    # gold icon and title so a timer alone cannot trigger a shop action.
+    top = round(h * .38)
+    patch = rgb[top:round(h * .95)]
     r, g, b = patch.transpose(2, 0, 1)
     light = (r > 235) & (g > 225) & (b > 200)
     for rows, cols in ndimage.find_objects(ndimage.label(light)[0]):
         width, height = cols.stop - cols.start, rows.stop - rows.start
-        if height < 30 or not 2.7 < width / height < 6.3:
+        if height < 26 or not 2.7 < width / height < 6.3:
             continue
-        if abs(cols.start + cols.stop - w) > .06 * w or light[rows, cols].mean() < .58:
+        if abs(cols.start + cols.stop - w) > .12 * w or light[rows, cols].mean() < .58:
             continue
         tile = np.asarray(Image.fromarray(patch[rows, cols]).resize((574, 135)))
         title = tile[16:123, 120:447].max(axis=2) < 130
@@ -1815,12 +2002,12 @@ def _sell_tab_center(ink):
     # first, then verify their spacing and labels independently.
     occupied = ndimage.binary_closing(ink[28:89].any(axis=0), np.ones(12, bool))
     spans = ndimage.find_objects(ndimage.label(occupied)[0])
-    centers = [(s.start + s.stop) // 2 for s, in spans if 42 <= s.stop - s.start <= 65]
+    centers = [(s.start + s.stop) // 2 for s, in spans if 38 <= s.stop - s.start <= 70]
     for buy in centers:
-        if not 310 < buy < 590 or not _stall_word(ink[24:91, buy-36:buy+36], 'Buy'):
+        if not 260 < buy < 680 or not _stall_word(ink[24:91, buy-36:buy+36], 'Buy'):
             continue
         for sell in centers:
-            if 224 <= sell - buy <= 242 and _stall_word(ink[24:89, sell-36:sell+36], 'Sell'):
+            if 198 <= sell - buy <= 268 and _stall_word(ink[24:89, sell-36:sell+36], 'Sell'):
                 return sell
     return None
 
@@ -1831,7 +2018,7 @@ def stall_ui(rgb):
     light = (r > 235) & (g > 218) & (b > 182)
     for rows, cols in ndimage.find_objects(ndimage.label(light)[0]):
         width, height = cols.stop - cols.start, rows.stop - rows.start
-        if width < w * .48 or height < h * .45 or abs(cols.start + cols.stop - w) > .04 * w:
+        if width < w * .40 or height < h * .40 or abs(cols.start + cols.stop - w) > .12 * w:
             continue
         # Use panel-relative positions so desktop scaling and window moves
         # cannot move a click away from the verifying label.
@@ -1846,8 +2033,23 @@ def stall_ui(rgb):
 
         selected = (_stall_word(ink[116:169, 21:154], 'YOURS') and
                     _stall_word(ink[115:168, 806:972], 'SELLING'))
-        add_all = (selected and _stall_word(ink[120:163, 405:517], 'Add all') and
-                   _stall_word(ink[120:163, 569:759], 'Add duplicates'))
+        # Locate Add all by its own text. An adjacent filter or an additional
+        # inventory button can move the label inside the left column.
+        add_all = None
+        if selected:
+            band = ink[120:163]
+            letters = ndimage.binary_closing(band.any(axis=0), np.ones(12, bool))
+            for span, in ndimage.find_objects(ndimage.label(letters)[0]):
+                if not 340 <= span.start < 580 or not 51 <= span.stop-span.start <= 86:
+                    continue
+                if _stall_word(band[:, span], 'Add all'):
+                    center = (span.start+span.stop)//2
+                    # Require the space for the click inside the button's edge.
+                    rim = band[16:27].sum(axis=0) >= 5
+                    if (rim[center-85:center-63].any() and rim[center+64:center+85].any()
+                            and not rim[center+43:center+55].any()):
+                        add_all = point(center, 141)
+                        break
         stock = selected and ink[200:344, 48:255].mean() > .01
         batch = selected and ink[200:344, 833:1040].mean() > .01
         # Hovering over the button can hide the last word with the game cursor.
@@ -1860,8 +2062,15 @@ def stall_ui(rgb):
         coin = (button[:, :, 0] > 201) & (button[:, :, 2] < 132)
         ready = (batch and take_back and green.mean() > .60 and coin.sum() > 60 and
                  _stall_word(label[:, start:start + 58], 'Sell batch'))
-        return {'x': point(1547, 56), 'tab': point(sell_tab, 57), 'scale': width / 1604,
-                'add': point(460, 141) if add_all else None,
+        # The rendered count and price in the tray header stay outside the
+        # hover effects. Also include the first row of fish names, not moving art.
+        tray_id = None
+        header = ink[119:164, 970:1320]
+        if batch and header.sum() >= 25:
+            tray_id = (np.packbits(header).tobytes() +
+                       np.packbits(ink[260:296, 840:1550]).tobytes())
+        return {'tray_id': tray_id, 'x': point(1547, 56), 'tab': point(sell_tab, 57), 'scale': width / 1604,
+                'add': add_all,
                 'sell': point(1194, 701) if selected else None,
                 'take_back': point(1460, 141) if take_back else None,
                 'selected': selected, 'ready': bool(ready),
@@ -2235,12 +2444,27 @@ def offset_line(rgb, marker):
 
 # Merchant
 class Merchant:
-    """Sell one verified tray at a time, or stage and undo a preview."""
+    """Run one shop action at a time and confirm the result before advancing."""
+    LIMIT = 3
+    LABEL = {'tab': 'Sell tab', 'add': 'Add all', 'sell': 'Sell batch',
+             'take_back': 'Take all back', 'x': 'Close shop'}
 
     def __init__(self, trip):
         self.trip = trip
         self.run = trip.run
         self.staged = False
+        self.tray_id = None
+        self.failure = None
+
+    def _note(self, message, point=None):
+        recorder = getattr(self.run, 'sale_recording', None)
+        if recorder:
+            recorder.note(message, point)
+
+    def _fail(self, message):
+        self.failure = message
+        self.run.report('Fish stall · ' + message)
+        return False
 
     def _panel(self, predicate, timeout=3):
         def inspect(rgb):
@@ -2254,9 +2478,9 @@ class Merchant:
         point = panel.get(control)
         if not point or not self.trip.active():
             return False
-        # Aim inside the button, clear of the words read again after hover.
+        # Keep the cursor beyond the label used for the post-hover check.
         scale = panel['scale']
-        offsets = {'tab': 68, 'add': 47, 'take_back': 74, 'sell': 260, 'x': 20}
+        offsets = {'tab': 68, 'add': 61, 'take_back': 74, 'sell': 260, 'x': 30}
         target = point[0] + round(offsets[control] * scale), point[1]
 
         def still_valid(rgb):
@@ -2266,21 +2490,124 @@ class Merchant:
             if max(abs(a - b) for a, b in zip(current[control], point)) > 3:
                 return False
             if control == 'sell':
-                return current['selected'] and current['batch'] and current['ready']
+                return (current['selected'] and current['batch'] and current['ready']
+                        and current.get('tray_id') == self.tray_id)
             if control == 'add':
-                return current['selected'] and current['stock'] and not current['batch']
+                return current['selected'] and current['stock'] and self._clear(current)
             if control == 'take_back':
-                return current['selected'] and current['batch']
+                return current['selected'] and current['batch'] and (
+                    self.tray_id is None or current.get('tray_id') == self.tray_id)
             return control == 'x' or not current['selected']
 
-        return self.trip.click_point(target, still_valid)
+        sent = self.trip.click_point(target, still_valid)
+        self._note(('Clicked ' if sent else 'Skipped ') + self.LABEL[control], target)
+        if self.trip.active():
+            self.run.center_pointer()
+        return sent
 
     @staticmethod
     def _clear(panel):
         return not panel['batch'] and not panel['ready'] and not panel['take_back']
 
+    def _open(self):
+        for attempt in range(1, self.LIMIT+1):
+            if not self.trip.active():
+                break
+            frame = self.run.capture()
+            panel = stall_ui(frame)
+            if panel:
+                return panel
+            if not has_shop_prompt(frame):
+                return self.trip.wait(stall_ui, 3)
+            self.run.report(f'Fish stall · Opening shop ({attempt}/3)')
+            self.trip.step('e', .11, False)
+            self._note('Pressed E')
+            panel = self.trip.wait(stall_ui, 2.5)
+            if panel:
+                return panel
+        return None
+
+    def _select(self, panel):
+        for attempt in range(1, self.LIMIT+1):
+            if not panel or panel['selected'] or not self.trip.active():
+                break
+            self.run.report(f'Fish stall · Sell tab ({attempt}/3)')
+            self._click(panel, 'tab')
+            if self._panel(lambda ui: True, 1.6):
+                break
+            panel = self.trip.wait(stall_ui, 1)
+        # Do not take over a tray left behind by a person or a previous session.
+        return self._panel(self._clear, 2.5)
+
+    def _stage(self, panel):
+        for attempt in range(1, self.LIMIT+1):
+            if not panel or not self.trip.active():
+                return None
+            if not panel['batch']:
+                if not panel['stock']:
+                    return None
+                self.run.report(f'Fish stall · Add all ({attempt}/3)')
+                self.run.stop.wait(.18)
+                if self._click(panel, 'add'):
+                    self.staged = True
+            staged = self._panel(lambda ui: ui['batch'], 1.65 if attempt < self.LIMIT else 4)
+            if staged:
+                if not self.staged:
+                    return None
+                # Cards can arrive before the selling price and button.
+                return self._panel(lambda ui: ui['batch'] and ui['ready'], 4)
+            panel = self._panel(lambda ui: True, 1)
+        return None
+
+    def _sell(self, panel):
+        self.tray_id = panel.get('tray_id')
+        if not self.tray_id:
+            return None
+        sent = False
+        for attempt in range(1, self.LIMIT+1):
+            if not self.trip.active():
+                return None
+            # Sample again after the price and the button have had time to settle.
+            self.run.stop.wait(.25)
+            current = self._panel(lambda ui: True, 1.4)
+            if not current:
+                return None
+            if self._clear(current):
+                if not sent:
+                    return None
+                self.run.stop.wait(.2)
+                return self._panel(self._clear, 1)
+            if not current['ready'] or current.get('tray_id') != self.tray_id:
+                self._note('Tray changed or disabled. No further Sell clicks.')
+                return None
+            self.run.report(f'Fish stall · Sell batch ({attempt}/3)')
+            sent = self._click(current, 'sell') or sent
+            # A disabled or replaced tray is never permission to click again.
+            # Verify the same tray and price again after each response window.
+            changed = False
+
+            def observe(ui):
+                nonlocal changed
+                if self._clear(ui):
+                    return True
+                if ui.get('tray_id') != self.tray_id or not ui['ready']:
+                    changed = True
+                return False
+
+            clear = self._panel(observe, 1.65 if attempt < self.LIMIT else 5)
+            if changed and not clear:
+                clear = self._panel(self._clear, 3)
+            if clear:
+                if not sent:
+                    return None
+                self.run.stop.wait(.22)
+                return self._panel(self._clear, 1.5)
+            if changed:
+                return None
+        return None
+
     def _restore(self):
-        for _ in range(3):
+        for _ in range(self.LIMIT):
             if not self.trip.active():
                 break
             self.run.center_pointer()
@@ -2289,79 +2616,84 @@ class Merchant:
                 continue
             if self._clear(panel):
                 return True
+            if self.tray_id is not None and panel.get('tray_id') != self.tray_id:
+                return False
             if self._click(panel, 'take_back') and self._panel(self._clear, 2):
+                self.run.report('Fish stall · Returned unsold tray')
                 return True
         return False
 
     def _close(self):
-        if not self.trip.active():
-            return False
-        self.run.center_pointer()
-        panel = self.trip.wait(stall_ui, 1)
-        if panel and not self._click(panel, 'x'):
-            return False
-        return bool(self.trip.wait(has_shop_prompt, 2))
+        for _ in range(self.LIMIT):
+            if not self.trip.active():
+                return False
+            self.run.center_pointer()
+            frame = self.run.capture()
+            if has_shop_prompt(frame):
+                return True
+            panel = stall_ui(frame)
+            if panel and not panel['batch']:
+                self._click(panel, 'x')
+            if self.trip.wait(has_shop_prompt, 1.5):
+                return True
+        return False
 
     def _batches(self, dry_run):
-        panel = self.trip.wait(stall_ui, 3)
+        panel = self._open()
         if not panel:
-            return False
-        if not panel['selected'] and not self._click(panel, 'tab'):
-            return False
-        panel = self._panel(self._clear)
+            return self._fail('Could not recognize the open shop')
+        panel = self._select(panel)
         batches = 0
         while panel and self.trip.active():
             if not panel['stock']:
                 # A redraw between batches can briefly hide all item cards.
-                self.run.stop.wait(.4)
-                panel = self._panel(self._clear, 1)
+                self.run.stop.wait(.7)
+                panel = self._panel(self._clear, 2)
                 if not panel:
-                    return False
+                    break
                 if not panel['stock']:
                     self.run.report('Fish stall · No fish left to sell')
                     return True
-            if not self._click(panel, 'add'):
-                return False
-            self.staged = True
-            panel = self._panel(lambda ui: ui['batch'] and ui['ready'], 3)
+            self.tray_id = None
+            panel = self._stage(panel)
             if not panel:
-                return False
+                return self._fail('Add all or tray price not confirmed')
             if dry_run:
                 self.run.report('Fish stall · Returning preview fish')
                 return True
-            if not self._click(panel, 'sell'):
-                return False
-            # A delayed response must never trigger a second Sell click.
-            panel = self._panel(self._clear, 5)
+            panel = self._sell(panel)
             if not panel:
-                return False
+                return self._fail('Sale not confirmed · Check the tray')
             self.staged = False
+            self.tray_id = None
             batches += 1
-            self.run.report(f'Fish stall · Sold {batches} batches')
-        return False
+            self.run.report(f'Fish stall · Batch {batches} cleared')
+        return self._fail('Sell tab or empty tray not confirmed')
 
     def trade(self, dry_run=True):
         """Only an explicit False enables selling. Verify return to gameplay."""
         if not self.trip.active() or not has_shop_prompt(self.run.capture()):
-            return False
-        self.run.report('Fish stall · Opening shop')
-        self.trip.step('e', .08, False)
+            return self._fail('Shop prompt disappeared')
         completed = False
         try:
             completed = self._batches(dry_run is not False)
         except (OSError, RuntimeError):
-            self.run.report('Fish stall · Lost the shop view')
+            self._fail('Lost the shop view')
         finally:
             try:
                 restored = not self.staged or self._restore()
             except (OSError, RuntimeError):
                 restored = False
             try:
-                closed = self._close()
+                closed = restored and self._close()
             except (OSError, RuntimeError):
                 closed = False
             if restored:
                 self.staged = False
+        if not restored:
+            return self._fail('Check unsold tray before restarting')
+        if not closed and not self.failure:
+            return self._fail('Could not confirm the shop closed')
         return completed and restored and closed
 
 
@@ -2398,11 +2730,22 @@ class Trip:
         if self.active():
             mouse(1,1,0,0,0)
             self.run.stop.wait(.08)
-        if not self.active() or not verify(self.run.capture()) or not self.active():
+        if not self.active():
+            return False
+        hovered = self.run.capture()
+        valid = verify(hovered)
+        if not self.active():
+            return False
+        recording = getattr(self.run, 'sale_recording', None)
+        if recording and recording.in_shop:
+            recording.observe(hovered, force=True)
+        if not valid or not self.active():
             return False
         pos = wt.POINT()
         if not get_cursor(ct.byref(pos)) or max(abs(pos.x-x),abs(pos.y-y)) > 5:
             return False
+        if recording and recording.in_shop:
+            recording.note('Mouse down', point)
         self.run.click(.074)
         self.run.stop.wait(.34)
         return True
@@ -2730,13 +3073,21 @@ class Trip:
         if not self.spawn('Ice lake'):
             return False
         # At the verified overhead Ice Lake heading the counter is below spawn.
-        for duration in (.47, .16, .14):
-            self.step('s', duration, False)
-            if self.wait(has_shop_prompt, .65):
-                return True
-            if not self.active() or rod_slot(self.run.capture()) is None:
-                return False
-        return False
+        recording = getattr(self.run, 'sale_recording', None)
+        if recording:
+            recording.in_shop = True
+            recording.note('Approaching the Ice Lake counter')
+        try:
+            for duration in (.47, .16, .14):
+                self.step('s', duration, False)
+                if self.wait(has_shop_prompt, .8):
+                    return True
+                if not self.active() or rod_slot(self.run.capture()) is None:
+                    return False
+            return False
+        finally:
+            if recording:
+                recording.in_shop = False
 
 
 from pathlib import Path
@@ -3407,7 +3758,7 @@ class Panel:
         self._row(164,'open_crates','Open crates','crate')
         self._line([LEFT+17,191,RIGHT-17,191],LINE)
         self._row(224,'auto_sell','Auto sell at Ice Lake','coins',not a.running,
-                  'Check the bag at each cast and sell at 900 fish.')
+                  'Sell at 900 fish. Save the last 3 shop replays locally.')
         self._rect((LEFT,272,RIGHT,370),'#301921',10,'#532330')
         self._icon('info',LEFT+27,299,18,PINK)
         self._text(LEFT+51,299,'Add all sells every eligible fish',15,PINK,'bold')
@@ -3443,10 +3794,29 @@ class Panel:
         self._text(LEFT+19,389,'Roblox uses a 16:9 view. Aim and recovery run automatically.',14,SOFT)
         self._text(LEFT+19,418,'Current spot returns to the area’s usual shore after selling.',14,MUTED)
 
+    def _replays(self):
+        import os
+        import subprocess
+        try:
+            directory = replay_root()
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if sys.platform == 'darwin':
+                subprocess.Popen(['/usr/bin/open', str(directory)])
+            else:
+                os.startfile(str(directory))
+        except OSError:
+            self.app.record('Could not open the sale replay folder')
+            self.refresh()
+
     def _activity(self):
         events = list(self.app.activity)
         self.scroll = min(max(0,self.scroll),max(0,len(events)-7))
-        self._heading('Scroll for earlier activity' if len(events)>7 else '')
+        self._heading()
+        key = 'replays'
+        rect = (RIGHT-152,87,RIGHT,120)
+        self.targets[key] = (rect, self._replays)
+        self._rect(rect, HOT if self.hover == key else CARD,8,EDGE)
+        self._text(RIGHT-76,104,'Sale replays',14,PINK,'bold','m')
         self._rect((LEFT,132,RIGHT,454),CARD,11,EDGE)
         if not events:
             cx = (LEFT+RIGHT)/2

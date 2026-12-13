@@ -56,6 +56,19 @@ Simple leaves movement and camera controls alone. Press **F9** before changing a
 - It normally travels to Ice Lake, verifies the shop, uses **Add all** and **Sell batch**, then returns to your chosen shore. **Current spot** returns to the area's usual shore after selling. Choose **Bay** for that side of the beach. If the tray state is uncertain, check the shop before restarting.
 - **Open crates** keeps the loop going through crate prompts. **Christmas mode** fishes during the first ten minutes of each hour and makes occasional standby casts.
 
+### Checking an auto sale
+
+If **Add all** or **Sell batch** misses a click, the macro checks the shop again before retrying. It makes up to three attempts per button. A second Sell click requires an unchanged tray header, matching first-row names and an enabled button. If the tray changes unexpectedly, the macro stops and shows the last step in **Activity**.
+
+With Auto sell enabled, the app saves a local event log for each sale attempt. It takes snapshots of the visible game area during the final approach to the counter and the shop interaction. Keep Roblox unobstructed. Overlays, chat and player names visible there may be included. No replay is uploaded. Simple mode and ordinary fishing do not record replays.
+
+Open **Activity → Sale replays**, open the newest dated folder and double-click **index.html**. Use **Previous** and **Next** to check the click positions and the game's response. An attempt that stops before reaching the counter may have only an event log.
+
+The app keeps the last three attempts, with up to 240 images per attempt. To remove a recording, delete its dated folder. You can also remove the entire Sales folder after closing the app.
+
+- Windows stores the recordings in `%LOCALAPPDATA%\MeowfishingMacro\Sales`.
+- macOS stores them in `~/Library/Application Support/MeowfishingMacro/Sales`.
+
 ## Updates and removal
 
 Close the macro and download a fresh copy of the latest installer. Each downloaded script installs its own release. On Mac, remove the optional Desktop link separately when uninstalling. On Windows, remove the app's shortcuts and its folder at `%LOCALAPPDATA%\Programs\MeowfishingMacro` to uninstall. On macOS, remove `~/Applications/Meowfishing Macro.app`. The Mac launcher writes startup errors to `~/Library/Logs/Meowfishing Macro.log`.
@@ -66,4 +79,4 @@ The [running-baseline tag](https://github.com/AloeVeraZ/meowfishing_macro/tree/r
 
 [GitHub Actions](https://github.com/AloeVeraZ/meowfishing_macro/actions/workflows/install.yml) exercises native installs, panel rendering, mode selection and shoreline loading on all four targets. Those checks do not run Roblox. Live fishing was tested on Windows x64. Gameplay on Windows ARM64 and macOS still needs live testing.
 
-For maintainers, `python build_icons.py` compiles the SVG into PNG, ICNS and ICO resources using `resvg-py`. Running `python package.py v1.1.0` creates the universal launcher, application archive and checksums in `dist/`. Publish all three together under the matching tag. Update `setup.sha256` to the launcher's digest for the published-install check.
+For maintainers, `python build_icons.py` compiles the SVG into PNG, ICNS and ICO resources using `resvg-py`. Running `python package.py v1.2.0` creates the universal launcher, application archive and checksums in `dist/`. Publish all three together under the matching tag. Update `setup.sha256` to the launcher's digest for the published-install check.

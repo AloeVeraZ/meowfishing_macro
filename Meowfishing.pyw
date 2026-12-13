@@ -1,0 +1,3679 @@
+import ctypes as ct
+from ctypes import wintypes as wt
+from collections import deque
+import queue
+import struct
+import sys
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+from scipy import ndimage
+
+
+user32 = ct.WinDLL('user32', use_last_error=True)
+kernel32 = ct.WinDLL('kernel32', use_last_error=True)
+gdi32 = ct.WinDLL('gdi32', use_last_error=True)
+user32.SetProcessDPIAware()
+
+
+def api(dll, name, result, *arguments):
+    function = getattr(dll, name)
+    function.restype = result
+    function.argtypes = arguments
+    return function
+
+
+foreground = api(user32, 'GetForegroundWindow', wt.HWND)
+focus = api(user32, 'SetForegroundWindow', wt.BOOL, wt.HWND)
+client_rect = api(user32, 'GetClientRect', wt.BOOL, wt.HWND, ct.POINTER(wt.RECT))
+to_screen = api(user32, 'ClientToScreen', wt.BOOL, wt.HWND, ct.POINTER(wt.POINT))
+get_cursor = api(user32, 'GetCursorPos', wt.BOOL, ct.POINTER(wt.POINT))
+set_cursor = api(user32, 'SetCursorPos', wt.BOOL, ct.c_int, ct.c_int)
+mouse = api(user32, 'mouse_event', None, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, ct.c_size_t)
+keyboard = api(user32, 'keybd_event', None, wt.BYTE, wt.BYTE, wt.DWORD, ct.c_size_t)
+register_hotkey = api(user32, 'RegisterHotKey', wt.BOOL, wt.HWND, ct.c_int, wt.UINT, wt.UINT)
+unregister_hotkey = api(user32, 'UnregisterHotKey', wt.BOOL, wt.HWND, ct.c_int)
+peek_message = api(user32, 'PeekMessageW', wt.BOOL, ct.POINTER(wt.MSG), wt.HWND,
+                   wt.UINT, wt.UINT, wt.UINT)
+visible = api(user32, 'IsWindowVisible', wt.BOOL, wt.HWND)
+is_window = api(user32, 'IsWindow', wt.BOOL, wt.HWND)
+minimized = api(user32, 'IsIconic', wt.BOOL, wt.HWND)
+window_title = api(user32, 'GetWindowTextW', ct.c_int, wt.HWND, wt.LPWSTR, ct.c_int)
+window_pid = api(user32, 'GetWindowThreadProcessId', wt.DWORD, wt.HWND, ct.POINTER(wt.DWORD))
+open_process = api(kernel32, 'OpenProcess', wt.HANDLE, wt.DWORD, wt.BOOL, wt.DWORD)
+process_name = api(kernel32, 'QueryFullProcessImageNameW', wt.BOOL, wt.HANDLE,
+                   wt.DWORD, wt.LPWSTR, ct.POINTER(wt.DWORD))
+close_handle = api(kernel32, 'CloseHandle', wt.BOOL, wt.HANDLE)
+enum_callback = ct.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+enum_windows = api(user32, 'EnumWindows', wt.BOOL, enum_callback, wt.LPARAM)
+get_dc = api(user32, 'GetDC', wt.HDC, wt.HWND)
+release_dc = api(user32, 'ReleaseDC', ct.c_int, wt.HWND, wt.HDC)
+create_dc = api(gdi32, 'CreateCompatibleDC', wt.HDC, wt.HDC)
+delete_dc = api(gdi32, 'DeleteDC', wt.BOOL, wt.HDC)
+create_dib = api(gdi32, 'CreateDIBSection', wt.HBITMAP, wt.HDC, ct.c_void_p,
+                 wt.UINT, ct.POINTER(ct.c_void_p), wt.HANDLE, wt.DWORD)
+select_object = api(gdi32, 'SelectObject', wt.HANDLE, wt.HDC, wt.HANDLE)
+delete_object = api(gdi32, 'DeleteObject', wt.BOOL, wt.HANDLE)
+copy_bits = api(gdi32, 'BitBlt', wt.BOOL, wt.HDC, ct.c_int, ct.c_int, ct.c_int,
+                ct.c_int, wt.HDC, ct.c_int, ct.c_int, wt.DWORD)
+flush_gdi = api(gdi32, 'GdiFlush', wt.BOOL)
+
+class MonitorInfo(ct.Structure):
+    _fields_ = [('size',wt.DWORD), ('monitor',wt.RECT), ('work',wt.RECT), ('flags',wt.DWORD)]
+
+monitor_for = api(user32,'MonitorFromWindow',wt.HANDLE,wt.HWND,wt.DWORD)
+monitor_info = api(user32,'GetMonitorInfoW',wt.BOOL,wt.HANDLE,ct.POINTER(MonitorInfo))
+
+F8, F9 = 0x77, 0x78
+BITE_TIMEOUT = 11.0
+SALE_AT = 900
+
+
+def roblox_window():
+    found = []
+
+    @enum_callback
+    def inspect(hwnd, _):
+        title = ct.create_unicode_buffer(100)
+        if not visible(hwnd) or not window_title(hwnd, title, len(title)) or title.value != 'Roblox':
+            return True
+        pid = wt.DWORD()
+        window_pid(hwnd, ct.byref(pid))
+        handle = open_process(0x1000, False, pid.value)
+        if handle:
+            try:
+                path = ct.create_unicode_buffer(1024)
+                size = wt.DWORD(len(path))
+                if process_name(handle, 0, path, ct.byref(size)):
+                    if Path(path.value).name.lower() == 'robloxplayerbeta.exe':
+                        found.append(hwnd)
+            finally:
+                close_handle(handle)
+        return True
+
+    enum_windows(inspect, 0)
+    if foreground() in found:
+        return foreground()
+    return found[0] if len(found) == 1 else None
+
+
+def bounds(hwnd):
+    rect, origin = wt.RECT(), wt.POINT()
+    if not client_rect(hwnd, ct.byref(rect)) or not to_screen(hwnd, ct.byref(origin)):
+        raise RuntimeError('The Roblox window closed.')
+    if rect.right < 500 or rect.bottom < 360:
+        raise RuntimeError('Make the Roblox window at least 500 × 360.')
+    return origin.x, origin.y, origin.x + rect.right, origin.y + rect.bottom
+
+
+class ScreenCapture:
+    def __init__(self, box):
+        x0, y0, x1, y1 = box
+        self.x = x0
+        self.y = y0
+        self.width = x1 - x0
+        self.height = y1 - y0
+        self.screen = None
+        self.memory = None
+        self.bitmap = None
+        self.previous = None
+
+    def __enter__(self):
+        self.screen = get_dc(None)
+        self.memory = create_dc(self.screen) if self.screen else None
+        if not self.memory:
+            self.__exit__()
+            raise RuntimeError('Could not capture Roblox.')
+        info = ct.create_string_buffer(struct.pack('<IiiHHIIiiII', 40, self.width,
+                                                  -self.height, 1, 32, 0, 0, 0, 0, 0, 0))
+        bits = ct.c_void_p()
+        self.bitmap = create_dib(self.memory, info, 0, ct.byref(bits), None, 0)
+        if not self.bitmap or not bits.value:
+            self.__exit__()
+            raise RuntimeError('Could not capture Roblox.')
+        self.previous = select_object(self.memory, self.bitmap)
+        buffer = (ct.c_ubyte * (self.width * self.height * 4)).from_address(bits.value)
+        self.pixels = np.ctypeslib.as_array(buffer).reshape(self.height, self.width, 4)
+        return self
+
+    def __exit__(self, *_):
+        if self.previous:
+            select_object(self.memory, self.previous)
+        if self.bitmap:
+            delete_object(self.bitmap)
+        if self.memory:
+            delete_dc(self.memory)
+        if self.screen:
+            release_dc(None, self.screen)
+
+    def read(self):
+        if not copy_bits(self.memory, 0, 0, self.width, self.height,
+                         self.screen, self.x, self.y, 0x00CC0020):
+            raise RuntimeError('Could not capture Roblox.')
+        flush_gdi()
+        return self.pixels[:, :, 2::-1]
+
+
+def charge_meter(rgb):
+    red, green, blue = rgb.transpose(2, 0, 1)
+    fill = (red == 95) & (green == 168) & (blue == 160)
+    gold = (red == 242) & (green == 181) & (blue == 78)
+    return int(fill.sum(axis=1).max()), int(gold.sum(axis=1).max())
+
+
+def bite_markers(rgb, roi=None, broad=False):
+    """Find "!" bite markers. roi=(x0, y0, x1, y1) limits the search to a small area.
+
+    broad=True also accepts markers whose outer rim is a different light color
+    (rare or event fish). It is only used next to the player's own bobber.
+    """
+    height = rgb.shape[0]
+    left = top = 0
+    if roi is not None:
+        left, top = max(0, int(roi[0])), max(0, int(roi[1]))
+        rgb = rgb[top:max(top, int(roi[3])), left:max(left, int(roi[2]))]
+        if rgb.shape[0] < 12 or rgb.shape[1] < 12:
+            return []
+    red, green, blue = rgb.astype(np.int16).transpose(2, 0, 1)
+    light = (red >= 243) & (green >= 236) & (green <= 252) & (blue >= 218) & (blue <= 234)
+    dark = ((red >= 35) & (red <= 49) & (green >= 27) & (green <= 41) &
+            (blue >= 41) & (blue <= 55))
+    if broad:
+        low = np.minimum(np.minimum(red, green), blue)
+        high = np.maximum(np.maximum(red, green), blue)
+        light = light | ((low >= 160) & (red + green + blue >= 600) & (high - low <= 100))
+        dark = dark | ((high <= 80) & (high - low <= 40))
+    shadow = (red <= 96) & (green <= 96) & (blue <= 96)
+    markers = []
+    for mask, inner, stripes in ((light, dark, None), (dark, None, None), (shadow, None, rgb)):
+        for x, y in bite_outline(mask, inner, stripes, height):
+            x, y = x + left, y + top
+            if all(abs(x - px) > .035 * height or abs(y - py) > .05 * height for px, py in markers):
+                markers.append((x, y))
+    return markers
+
+
+def float_pixels(rgb):
+    red, green, blue = rgb.astype(np.int16).transpose(2, 0, 1)
+    orange = (red >= 165) & (red - green >= 58) & (green - blue >= 25) & (red - blue >= 100)
+    # In the night snow effect the same float appears tan, with a blue shadow.
+    tan = ((red >= 164) & (red <= 218) & (green >= 140) & (blue >= 90) &
+           (red - green > 10) & (red - green < 45) & (green - blue > 25) & (red - blue > 50))
+    return orange | tan
+
+
+def bobber_blobs(rgb):
+    """Orange bobber-sized blobs, as (x, y) fractions of the window."""
+    height, width = rgb.shape[:2]
+    left, top, bottom = int(width * .05), int(height * .07), int(height * .8)
+    orange = float_pixels(rgb[top:bottom, left:])
+    orange = ndimage.binary_closing(orange, np.ones((3, 5), dtype=bool))
+    labels, _ = ndimage.label(orange, structure=np.ones((3, 3), dtype=bool))
+    blobs = []
+    for label, (rows, columns) in enumerate(ndimage.find_objects(labels), 1):
+        blob_w, blob_h = columns.stop - columns.start, rows.stop - rows.start
+        if not (max(6, height * .009) <= blob_w <= height * .05 and 4 <= blob_h <= height * .045):
+            continue
+        if not .25 <= blob_h / blob_w <= 1.6 or (labels[rows, columns] == label).mean() < .35:
+            continue
+        blobs.append(((left + (columns.start + columns.stop) / 2) / width,
+                      (top + (rows.start + rows.stop) / 2) / height))
+    return blobs
+
+
+def near(point, other, dx, dy):
+    return abs(point[0] - other[0]) <= dx and abs(point[1] - other[1]) <= dy
+
+
+def above_bobber(marker, bobber):
+    # The local "!" floats just above the player's own bobber.
+    return abs(marker[0] - bobber[0]) <= .035 and -.10 <= marker[1] - bobber[1] <= .03
+
+
+def bite_outline(rims, inner_rim=None, candy_cane=None, frame_height=None):
+    frame_height = frame_height or rims.shape[0]
+    components, _ = ndimage.label(rims, structure=np.ones((3, 3), dtype=bool))
+    stems, dots = [], []
+    for label, bounds in enumerate(ndimage.find_objects(components), 1):
+        rows, columns = bounds
+        width, height = columns.stop - columns.start, rows.stop - rows.start
+        if width < 11 or width > 155 or height < 10:
+            continue
+        aspect = height / width
+        if 1.65 <= aspect <= 4.25:
+            stems.append((label, rows, columns, width))
+        elif .69 <= aspect <= 1.38:
+            dots.append((label, rows, columns, width))
+
+    for label, rows, columns, width in stems:
+        center_x = (columns.start + columns.stop) / 2
+        for dot_label, dot_rows, dot_columns, dot_width in dots:
+            gap = dot_rows.start - rows.stop
+            dot_x = (dot_columns.start + dot_columns.stop) / 2
+            if not (-.12 * width <= gap <= .78 * width and
+                    .48 * width <= dot_width <= 1.26 * width and
+                    abs(dot_x - center_x) <= .68 * width):
+                continue
+            stem_component = components[rows, columns] == label
+            dot_component = components[dot_rows, dot_columns] == dot_label
+            if not (.10 < stem_component.mean() < .76 and .09 < dot_component.mean() < .83):
+                continue
+            if inner_rim is not None and np.count_nonzero(inner_rim[rows, columns]) < width:
+                continue
+            if candy_cane is not None and not striped_bite(candy_cane[rows, columns],
+                                                          candy_cane[dot_rows, dot_columns]):
+                continue
+            if rows.stop - rows.start >= frame_height * .058:
+                yield int(dot_x), dot_rows.stop
+            break
+
+
+def striped_bite(stem, dot):
+    def stripe_colors(pixels):
+        red, green, blue = pixels.astype(np.int16).transpose(2, 0, 1)
+        red_stripe = (red >= 105) & (red - green >= 35) & (red - blue >= 26)
+        white_stripe = (red >= 179) & (green >= 172) & (blue >= 160)
+        return red_stripe, white_stripe
+
+    center = stem.shape[1] // 2
+    half_width = max(2, stem.shape[1] // 9)
+    red, white = stripe_colors(stem[:, center - half_width:center + half_width + 1])
+    red_rows = red.mean(axis=1) > .25
+    white_rows = white.mean(axis=1) > .25
+    if np.count_nonzero(red_rows[1:] & ~red_rows[:-1]) < 3 or white_rows.mean() < .17:
+        return False
+    red, white = stripe_colors(dot)
+    return red.mean() >= .08 and white.mean() >= .08
+
+
+def luck_glyph(rgb):
+    """Read the multiplier beside the top-right clover, ignoring the food timer."""
+    height, width = rgb.shape[:2]
+    hud = rgb[:min(round(height * .17), 120), max(width // 2, width - 650):].astype(np.int16)
+    red, green, blue = hud.transpose(2, 0, 1)
+    clover = ((green > 155) & (green - red > 38) & (green - blue > 8) &
+              (blue - red > 10) & (blue > 105))
+    labels, _ = ndimage.label(clover)
+    for rows, columns in ndimage.find_objects(labels):
+        if not columns.start or rows.stop == hud.shape[0]:
+            continue
+        w = columns.stop - columns.start
+        h = rows.stop - rows.start
+        if not (13 <= w <= 30 and .70 < w / h < 1.25 and clover[rows, columns].mean() > .37):
+            continue
+        x = columns.start + w // 2
+        y = rows.start + h // 2
+        if y < 8 or y + 9 > hud.shape[0] or x + 45 > hud.shape[1]:
+            continue
+        digits = hud[y - 8:y + 9, x + 14:x + 45].min(axis=2) > 138
+        if 20 <= digits.sum() <= 210:
+            return digits
+    return None
+
+
+def luck_changed(before, after):
+    """Compare readable multiplier masks with tolerance for one-pixel HUD shifts."""
+    if before is None or after is None:
+        return None
+    difference = min(np.count_nonzero(before ^ np.roll(after, (dy, dx), axis=(0, 1)))
+                     for dy in (-1, 0, 1) for dx in (-1, 0, 1))
+    return bool(difference > 24)
+
+
+def centered_nameplate(rgb):
+    """The camera centers our nameplate between casts, even in a crowd."""
+    h, w = rgb.shape[:2]
+    middle = w // 2
+    patch = rgb[int(h * .24):int(h * .54), middle - 120:middle + 120]
+    r, g, b = patch.astype(np.int16).transpose(2, 0, 1)
+    dark = ((r < 80) & (g < 75) & (b < 95) & (b >= g - 5) &
+            (b >= r - 12) & (np.abs(r - g) < 23))
+    for rows, cols in ndimage.find_objects(ndimage.label(dark)[0]):
+        width = cols.stop - cols.start
+        height = rows.stop - rows.start
+        if (32 <= width <= 180 and 14 <= height <= 60 and 1.12 <= width / height <= 4
+                and abs((cols.start + cols.stop) // 2 - 120) <= 3):
+            return True
+    return False
+
+
+def line_to_player(rgb, point):
+    """Look for a thin line extending from a float toward the local rod."""
+    height, width = rgb.shape[:2]
+    bx, by = point[0] * width, point[1] * height
+    # The rod can be on either side of center depending on casting direction.
+    direction = np.arctan2(height * .56 - by, width * .50 - bx)
+    length = max(45, int(height * .078))
+    angles = direction + np.linspace(-.96, .96, 101)[:, None]
+    # For a very short cast the float can hang *below* the rod's tip.
+    if .42 < point[1] < .62 and abs(point[0] - .5) < .12:
+        angles = np.vstack((angles, np.linspace(-2.6, -.54, 105)[:, None]))
+    distance = np.arange(7, length)[None, :]
+    offsets = np.arange(-12, 5, 2)[:, None, None]
+    xs = np.rint(bx + np.cos(angles) * distance).astype(int)
+    ys = np.rint(by + offsets + np.sin(angles) * distance).astype(int)
+    if xs.min() < 4 or ys.min() < 4 or xs.max() >= width - 4 or ys.max() >= height - 4:
+        return False
+    # Sample cross-sections of the line. A bright reflection is much wider.
+    across_x = np.rint(3 * np.sin(angles)).astype(int)
+    across_y = np.rint(3 * np.cos(angles)).astype(int)
+    center = rgb[ys, xs, 0].astype(np.int16)
+    edge = np.maximum(rgb[ys - across_y, xs + across_x, 0],
+                      rgb[ys + across_y, xs - across_x, 0])
+    return bool(((center - edge > 27) & (center > 115)).mean(axis=2).max() > .58)
+
+
+def linked_bite(rgb, anchor=None):
+    """Check for a stationary bite after a pause, when no camera pull is visible."""
+    h, w = rgb.shape[:2]
+    if anchor is not None:
+        x, y = anchor
+        area = ((x - .06) * w, (y - .36) * h, (x + .06) * w, (y + .06) * h)
+    else:
+        area = (.23 * w, 0, .90 * w, .83 * h)
+    matches = []
+    for px, py in bite_markers(rgb, area, broad=anchor is not None):
+        p = px / w, py / h
+        if anchor is not None and not above_bobber(p, anchor):
+            continue
+        # The camera can go overhead and project the end of the line
+        # slightly above the dot, particularly on the narrow Creek bridge.
+        offsets = (.022, .035, .05, .065)
+        if p[1] < .32:
+            offsets += (0., -.020, -.038, -.055, -.065, -.075)
+        if (any(line_to_player(rgb, (p[0], p[1] + dy)) for dy in offsets)
+                or (not centered_nameplate(rgb) and offset_line(rgb,p))):
+            matches.append(p)
+    return matches[0] if len(matches) == 1 else None
+
+
+def water_target(rgb):
+    """Find an open patch of pond in an unobstructed gameplay view."""
+    small = Image.fromarray(rgb).resize((160, 90), Image.Resampling.BOX)
+    r, g, b = np.asarray(small, dtype=np.int16).transpose(2, 0, 1)
+    pond = (g > 70) & (g > r + 32) & (b > r + 23) & (b * 2 > g)
+    deep = (b > 39) & (g > 24) & (g > r + 13) & (b > r + 28) & (b > g) & (b < g + 35)
+    cave = (b > 200) & (b > r + 85) & (b > g + 60) & (g > 40)
+    y, x = np.indices(r.shape)
+    play_area = (x >= 18) & (x < 142) & (y >= 15) & (y < 61)
+    play_area &= (y < 26) | (abs(x - 80) > 13)
+    # Smooth water can contain small ripples, snowflakes and crossing lines.
+    shade = (r + g + b) / 3
+    texture = abs(shade - ndimage.uniform_filter(shade, 3))
+    surface = (pond | cave | deep) & (texture < 10) & play_area
+    coverage = ndimage.uniform_filter(surface.astype(float), (7, 9))
+    clear = ndimage.distance_transform_edt(coverage > .67)
+    score = clear - .24 * abs(x - 80) - .1 * abs(y - 21)
+    score[~surface | (clear < 2) | (coverage < .79)] = -np.inf
+    row, col = np.unravel_index(score.argmax(), score.shape)
+    if np.isfinite(score[row, col]):
+        return (col + .5) / 160, (row + .5) / 90
+    return None
+
+
+def fishing_view(image):
+    if isinstance(image, np.ndarray):
+        image = Image.fromarray(image)
+    thumbnail = image.resize((80, 48), Image.Resampling.BOX)
+    return np.asarray(thumbnail, dtype=np.int16)[6:40, 4:76]
+
+
+def local_bite_motion(view, reference):
+    # The local bite pulls the camera. A nearby marker alone changes only a small patch.
+    difference = view - reference
+    difference -= np.median(difference, axis=(0, 1)).astype(np.int16)
+    changed = np.abs(difference).max(axis=2) > 12
+    tiles = changed.reshape(2, 17, 4, 18).mean(axis=(1, 3))
+    return np.count_nonzero(tiles > .08) >= 4 or np.count_nonzero(tiles > .16) >= 3
+
+
+def camera_shift(view, reference):
+    # Verify that background details actually moved in different parts of the
+    # player's camera. An avatar walking across one patch also changes its colors.
+    columns, rows = set(), set()
+    for y in (4, 14, 25):
+        for x in (6, 22, 40, 58):
+            patch = reference[y:y + 6, x:x + 8]
+            if patch.mean(axis=2).std() < 4:
+                continue
+            area = view[y - 3:y + 9, x - 4:x + 12]
+            windows = np.lib.stride_tricks.sliding_window_view(area, (6, 8), axis=(0, 1))
+            error = np.abs(windows.transpose(0, 1, 3, 4, 2) - patch).mean(axis=(2, 3, 4))
+            if error.min() + 1.2 < error[3, 4] * .85:
+                columns.add(x)
+                rows.add(y)
+        if len(columns) >= 2 and len(rows) >= 2:
+            return True
+    return False
+
+
+def own_marker(markers, size, anchor):
+    width, height = size
+    points = [(x / width, y / height) for x, y in markers]
+    if anchor is not None:
+        ax, ay = anchor
+        points = [(x, y) for x, y in points
+                  if ((x - ax) / .065) ** 2 + ((y - ay) / .095) ** 2 <= 1]
+    return points[0] if len(points) == 1 else None
+
+
+def reel_positions(rgb, width=None):
+    # width: full window width when rgb is only the left part of the window.
+    height = rgb.shape[0]
+    width = width or rgb.shape[1]
+    left, right = int(width * .085), int(width * .58)
+    # The reel follows the cat. A full overhead cast can push the red
+    # bobber as far down as 92% of the client, well below the hotbar top.
+    top, bottom = int(height * .02), height
+    red, green, blue = rgb[top:bottom, left:right].transpose(2, 0, 1)
+    muted = ((red >= 137) & (red <= 145) & (green >= 180) & (green <= 188) &
+             (blue >= 103) & (blue <= 111))
+    bright = ((red >= 162) & (red <= 170) & (green >= 208) & (green <= 216) &
+              (blue >= 122) & (blue <= 130))
+    target = muted | bright
+    column_counts = target.sum(axis=0)
+    center = int(column_counts.argmax())
+    if column_counts[center] < 12:
+        return None
+    start, end = max(0, center - 36), min(right - left, center + 37)
+    rows = np.flatnonzero(target[:, start:end].sum(axis=1) >= 5)
+    if len(rows) < 12 or np.ptp(rows) > height * .34:
+        return None
+    red, green, blue = red[:, start:end], green[:, start:end], blue[:, start:end]
+    bobber = ((red >= 210) & (red <= 224) & (green >= 65) & (green <= 80) &
+              (blue >= 52) & (blue <= 69))
+    # The event reel's red bow can share pixels with the bobber's color.
+    # Select the densest group of red rows, so the bow cannot invalidate a valid bobber.
+    reds_by_row = bobber.sum(axis=1)
+    band = max(23, round(height * .037))
+    density = np.convolve(reds_by_row, np.ones(band, dtype=int), mode='valid')
+    first = int(density.argmax())
+    if density[first] < 22:
+        return None
+    bobber_rows = np.repeat(np.arange(first, first + band), reds_by_row[first:first + band])
+    return (float((rows.min() + rows.max()) / 2 + top),
+            float(np.median(bobber_rows) + top))
+
+
+def catch_dialog(rgb):
+    height, width = rgb.shape[:2]
+    top = round(height * .56)
+    # The centered cream panel grows upward for event badges and quest text.
+    area = rgb[top::2, ::2]
+    r, g, b = area.transpose(2, 0, 1)
+    cream = (r >= 232) & (r <= 254) & (g >= 217) & (g <= 246) & (b >= 180) & (b <= 222)
+    labels, _ = ndimage.label(cream)
+    for rows, cols in ndimage.find_objects(labels):
+        panel_w = cols.stop - cols.start
+        panel_h = rows.stop - rows.start
+        # Short catches such as Old Boot use a narrower panel on wide screens.
+        # Coordinates here are half-resolution from the sampling above.
+        if panel_w < min(width * .14, height * .18) or panel_h < height * .038:
+            continue
+        if abs(cols.start + cols.stop - width / 2) > width * .06:
+            continue
+        if top + rows.stop * 2 < height * .86 or cream[rows, cols].mean() < .52:
+            continue
+        # The advance arrow stays near the panel's lower right across dialog sizes.
+        corner = area[rows.start + panel_h // 2:rows.stop,
+                      cols.start + 3 * panel_w // 4:cols.stop]
+        red, green, blue = corner.transpose(2, 0, 1)
+        pink = (red >= 148) & (red <= 183) & (green >= 78) & (green <= 112) & (blue >= 94) & (blue <= 131)
+        if pink.sum() >= max(3, round(panel_w * .018)):
+            return True
+    return False
+
+
+def menu_close_button(rgb):
+    """Find the circular X in the header of a large centered game menu."""
+    h, w = rgb.shape[:2]
+    r, g, b = rgb[::3, ::3].transpose(2, 0, 1)
+    cream = (r > 230) & (g > 220) & (b >= 185) & (r.astype(np.int16) > b.astype(np.int16) + 17)
+    for rows, cols in ndimage.find_objects(ndimage.label(cream)[0]):
+        top, left, right = rows.start * 3, cols.start * 3, cols.stop * 3
+        if not (.4 * w < right - left < .96 * w and (rows.stop - rows.start) * 3 > .5 * h
+                and top < h * .28 and abs(left + right - w) < .06 * w):
+            continue
+        x0 = right - round(.14 * h)
+        area = rgb[top:top + round(.14 * h), x0:right]
+        r1, g1, b1 = area.transpose(2, 0, 1)
+        ink = (r1 < 70) & (g1 < 60) & (b1 < 80)
+        pieces = ndimage.find_objects(ndimage.label(ink)[0])
+        for ys, xs in pieces:
+            d = xs.stop - xs.start
+            if not (.036 * h < d < .086 * h and .90 * d < ys.stop - ys.start < 1.1 * d):
+                continue
+            if not .15 < ink[ys, xs].mean() < .38:
+                continue
+            cx, cy = (xs.start + xs.stop) // 2, (ys.start + ys.stop) // 2
+            for dy, dx in pieces:
+                if not (.22 * d < dx.stop - dx.start < .40 * d and .22 * d < dy.stop - dy.start < .40 * d):
+                    continue
+                if abs(dx.start + dx.stop - 2 * cx) + abs(dy.start + dy.stop - 2 * cy) > .15 * d:
+                    continue
+                cross = ink[dy, dx]
+                if cross.trace() > .58 * len(cross) and np.fliplr(cross).trace() > .58 * len(cross):
+                    return x0 + cx, top + cy
+    return None
+
+
+def rod_slot(rgb, basket_box=False):
+    """Return rod selection when both hotbar slots are visible."""
+    height, width = rgb.shape[:2]
+    top = int(height * .73)
+    left = int(width * .12)
+    area = rgb[top:, left:int(width * .88)]
+    r, g, b = area.transpose(2, 0, 1)
+    dark = (r >= 28) & (r <= 58) & (g >= 20) & (g <= 58) & (b >= 34) & (b <= 84)
+    # The hotbar border is plum. Ice lake water can be just as dark,
+    # but has a higher green than red component and joins both borders.
+    dark &= r > g
+    for y in np.flatnonzero(dark.sum(axis=1) > height * .19):
+        runs = np.flatnonzero(np.diff(np.r_[False, dark[y], False])).reshape(-1, 2)
+        wide = [(x, end) for x, end in runs if end - x >= height * .045]
+        for (x, end), (basket, edge) in zip(wide, wide[1:]):
+            size = edge - basket
+            if not (2.8 * size < end - x < 3.9 * size and size * .07 < basket - end < size * .45):
+                continue
+            if abs(left + (x + edge) / 2 - width / 2) > size * .35:
+                continue
+            strip = area[y + 1:y + max(5, round(size * .13)), x + size // 2:end - size // 2]
+            if not strip.size:
+                continue
+            r1, g1, b1 = strip.transpose(2, 0, 1)
+            pink = (r1 >= 161) & (r1 <= 220) & (g1 >= 102) & (g1 <= 146) & (b1 >= 119) & (b1 <= 174)
+            cream = (r1 > 235) & (g1 > 225) & (b1 > 196)
+            selected = pink.mean(axis=1).max() > .82
+            if selected or cream.mean(axis=1).max() > .82:
+                if basket_box:
+                    return left + (basket + edge)//2, top + y, size
+                return bool(selected)
+    return None
+
+
+# Normalized digits from the hotbar, ordered 0 through 9.
+_BAG_DIGITS = np.unpackbits(np.frombuffer(bytes.fromhex(
+    '1f0fe71983e0f03c0f03c0f03c0f83e1dce7f87c'
+    '01c0f0fc7f79fc7e1c0701c0701c0701c0701c07'
+    '1e1fc63806018060180e0e0703c0e070380fffff'
+    '3f1fee180701c0e0707c0bc0700c03c0fc77f8fc'
+    '701c0f03c0e0386e3f8fffbfe0380e0380e03806'
+    'ffbfec0b00c03f8ff99e01c0300c03c1fce7f0f8'
+    '070180c0f0381e0701c8fff87e1f87e1fcf7f9fc'
+    'f03fc0f00c0300c3fc7f02018060180601806008'
+    '3f1fee1f0341dce1f07c3f1cfe1f03c0f877f8fc'
+    '3f1fef3b87e1f87e3dff23c0f03c0701c0701c06'
+), np.uint8)).reshape(10,160)
+
+
+def bag_count(frame):
+    box = rod_slot(frame, True)
+    if not box:
+        return None
+    x, y, size = box
+    crop = frame[y+round(.777*size):y+round(.94*size), x-size//3:x+size//3]
+    if not crop.size:
+        return None
+    ink = (crop[:,:,0] < 189) & (crop[:,:,0] > 96)
+    runs = np.flatnonzero(np.diff(np.r_[False,ink.any(0),False])).reshape(-1,2)
+    digits = []
+    for left,right in runs:
+        glyph = ink[:,left:right]
+        rows = np.flatnonzero(glyph.any(1))
+        if len(rows) < .085*size:
+            continue
+        if right-left > size*.11:
+            return None
+        glyph = glyph[rows[0]:rows[-1]+1]
+        bits = np.asarray(Image.fromarray(glyph.astype('uint8')*255).resize((10,16))) > 120
+        errors = np.count_nonzero(_BAG_DIGITS != bits.ravel(), axis=1)
+        if errors.min() > 38:
+            return None
+        digits.append(str(errors.argmin()))
+    return int(''.join(digits)) if 1 <= len(digits) <= 4 else None
+
+
+def crate_prompt(rgb):
+    height, width = rgb.shape[:2]
+    top, bottom = round(height * .49), round(height * .91)
+    left, right = round(width * .26), round(width * .74)
+    area = rgb[top:bottom, left:right]
+    red, green, blue = area.transpose(2, 0, 1)
+    gold = (red >= 244) & (green >= 183) & (green <= 211) & (blue >= 90) & (blue <= 122)
+    cream = (red >= 239) & (green >= 224) & (blue >= 186) & (blue <= 230)
+    components, _ = ndimage.label(gold)
+    for box in ndimage.find_objects(components):
+        rows, columns = box
+        button_w, button_h = columns.stop - columns.start, rows.stop - rows.start
+        if button_h < 15 or not 3.2 <= button_w / button_h <= 7.5:
+            continue
+        x = (columns.start + columns.stop) // 2
+        if abs(left + x - width / 2) > width * .055:
+            continue
+        if gold[box].mean() < .52 or rows.start < button_h:
+            continue
+        # The centered gold Open crate button sits directly below a slightly wider cream prompt.
+        prompt_top = max(0, rows.start - round(button_h * 1.13))
+        prompt_bottom = rows.start - max(2, round(button_h * .27))
+        half = button_w // 2
+        prompt = cream[prompt_top:prompt_bottom, max(0, x - half):x + half]
+        if prompt.size and prompt.mean() > .57:
+            return True
+    return False
+
+
+class FishingRun:
+    def __init__(self, hwnd, aim, stop, report, diagnostics, christmas=None):
+        self.hwnd = hwnd
+        self.christmas = christmas if christmas is not None else threading.Event()
+        self.next_idle_cast = None
+        self.retract_pending = False
+        self.verify_stowed = False
+        self.stow_checks = 0
+        self.aim = aim
+        self.default_aim = aim
+        self.cast_luck = None
+        self.line_out = False
+        self.check_existing = True
+        self.recovery_attempts = 0
+        self.last_target = None
+        self.known_spot = None
+        self.steps = 0
+        self.approach = True
+        self.simple = False
+        self.auto_aim = False
+        self.bag_checked = -1
+        self.last_count = None
+        self.unchanged = 0
+        self.sale_floor = SALE_AT
+        self.open_crates = True
+        self.biome, self.bay = 'Current spot', False
+        self.return_to_spot = True
+        self.fullscreen = True
+        self.arrived = False
+        self.route_failures = 0
+        # This guard belongs to the fishing session, not to individual
+        # Trip objects. Losing focus or retrying alignment cannot reset it.
+        self.travel_started = False
+        self.route_recoveries = 0
+        self.route_phase = None
+        self.auto_sell = False
+        self.sale_progress = self.retry_sale_at = 0
+        self.sale_interrupted = False
+        self.stop = stop
+        self.report = report
+        self.diagnostics = diagnostics
+        self.held = False
+        self.collect_pending = False
+        self.last_menu = -float('inf')
+        self.caught = 0
+        self.attempt = 0
+        self.last_equip = -float('inf')
+        self.confirmed_bite = None
+        self.cast_scene = None
+        self.pre_cast_bobbers = []
+        self.last_bobber = None
+
+    def active(self):
+        return not self.stop.is_set() and foreground() == self.hwnd and not minimized(self.hwnd)
+
+    def release(self):
+        if self.held:
+            mouse(4, 0, 0, 0, 0)
+            self.held = False
+
+    def press(self):
+        if not self.held and self.active():
+            # A resume can start in the middle of a reel with the pointer
+            # still on the macro window, possibly on a different monitor.
+            point = wt.POINT()
+            left, top, right, bottom = bounds(self.hwnd)
+            if not get_cursor(ct.byref(point)) or not (left <= point.x < right and top <= point.y < bottom):
+                self.center_pointer()
+                if not self.active():
+                    return
+            mouse(2, 0, 0, 0, 0)
+            self.held = True
+
+    def center_pointer(self):
+        x0, y0, x1, y1 = bounds(self.hwnd)
+        self.move((x0 + x1) // 2, (y0 + y1) // 2)
+
+    def click(self, duration):
+        self.press()
+        try:
+            self.stop.wait(duration)
+        finally:
+            self.release()
+
+    def move(self, x, y):
+        if not self.active():
+            return
+        point = wt.POINT()
+        if get_cursor(ct.byref(point)) and abs(point.x - x) <= 2 and abs(point.y - y) <= 2:
+            return
+        set_cursor(x, y)
+        self.stop.wait(.05)
+
+    def key(self, virtual_key, scan_code, duration=.05):
+        if not self.active():
+            return
+        keyboard(virtual_key, scan_code, 0, 0)
+        try:
+            if duration <= .1:
+                self.stop.wait(duration)
+            else:
+                end = time.monotonic() + duration
+                while self.active():
+                    remaining = end - time.monotonic()
+                    if remaining <= 0 or self.stop.wait(min(.05, remaining)):
+                        break
+        finally:
+            keyboard(virtual_key, scan_code, 2, 0)
+
+    def capture(self):
+        # Direct BitBlt capture: much faster than PIL ImageGrab, returns an RGB array.
+        with ScreenCapture(bounds(self.hwnd)) as capture:
+            return np.ascontiguousarray(capture.read())
+
+    def save(self, rgb, name, **options):
+        if self.diagnostics:
+            Image.fromarray(rgb).save(self.diagnostics / name, **options)
+
+    def prefix(self):
+        return f'Caught {self.caught}  ·  ' if self.caught else ''
+
+    def prepare_screen(self):
+        """Set up a 16:9 client once at the start of an advanced run."""
+        if not self.fullscreen or not self.active():
+            return
+        info = MonitorInfo()
+        info.size = ct.sizeof(info)
+        if not monitor_info(monitor_for(self.hwnd,2),ct.byref(info)):
+            return
+        area = info.monitor
+        target = (area.left,area.top,area.right,area.bottom)
+        def full():
+            return max(abs(x-y) for x,y in zip(bounds(self.hwnd),target)) <= 2
+        if abs((area.right-area.left)/(area.bottom-area.top)-16/9) < .015:
+            if full():
+                return
+            self.report('Setting up full screen')
+            self.key(0x7A,0x57,.11)
+            for _ in range(20):
+                if self.stop.wait(.1) or not self.active():
+                    return
+                if full():
+                    self.stop.wait(.55)
+                    return
+        elif full():
+            self.key(0x7A,0x57,.11)
+            self.stop.wait(.8)
+        if not self.active() or full():
+            return
+        # Fit a 16:9 client on non-widescreen and ultrawide monitors.
+        show = api(user32,'ShowWindow',wt.BOOL,wt.HWND,ct.c_int)
+        outer = api(user32,'GetWindowRect',wt.BOOL,wt.HWND,ct.POINTER(wt.RECT))
+        move = api(user32,'MoveWindow',wt.BOOL,wt.HWND,*([ct.c_int]*4),wt.BOOL)
+        show(self.hwnd,9)
+        if self.stop.wait(.25) or not self.active():
+            return
+        rect = wt.RECT()
+        if not outer(self.hwnd,ct.byref(rect)):
+            return
+        l,t,r,b = bounds(self.hwnd)
+        dw,dh = rect.right-rect.left-r+l, rect.bottom-rect.top-b+t
+        a = info.work
+        unit = min(120,(a.right-a.left-dw)//16,(a.bottom-a.top-dh)//9)
+        if unit >= 40:
+            w,h = unit*16+dw,unit*9+dh
+            move(self.hwnd,(a.left+a.right-w)//2,(a.top+a.bottom-h)//2,w,h,True)
+            self.stop.wait(.55)
+
+    def run(self):
+        try:
+            self.stop.wait(.3)
+            starting = True
+            while not self.stop.is_set() and is_window(self.hwnd):
+                if not self.active():
+                    self.release()
+                    self.check_existing = True
+                    self.report('Paused · Return to Roblox to resume')
+                    while not self.active() and not self.stop.is_set() and is_window(self.hwnd):
+                        self.stop.wait(.15)
+                    if not self.active():
+                        break
+                try:
+                    if starting:
+                        starting = False
+                        self.prepare_screen()
+                        if not self.active():
+                            continue
+                    if self.sale_interrupted:
+                        self.report('Stopped · Check the shop before restarting')
+                        return
+                    if self.fish():
+                        return
+                except (OSError, RuntimeError) as error:
+                    self.release()
+                    self.report(f'{error} · Retrying in 3 seconds')
+                    self.stop.wait(3)
+            self.report('Stopped' if self.stop.is_set() else 'Stopped · Roblox closed')
+        except Exception as error:
+            self.report(str(error))
+        finally:
+            self.release()
+
+    def travel_to_water(self):
+        """Retry using local landmarks. Permit one Travel plan per recovery."""
+        if self.arrived:
+            self.route_recoveries += 1
+            if self.route_recoveries > 2:
+                self.report('Stopped · Casts keep missing at the selected shore')
+                return True
+        self.arrived = False
+        trip = Trip(self)
+        target = trip.navigate(self.biome, self.bay)
+        if not self.active():
+            return False
+        if target is None:
+            self.route_failures += 1
+            if self.route_failures >= 3:
+                self.report('Stopped · Could not verify the shore at ' + self.biome)
+                return True
+            self.report('Looking again from here · Staying in this area')
+            self.stop.wait(1.3)
+            return False
+        self.route_failures = self.recovery_attempts = self.steps = 0
+        self.aim = self.default_aim = target
+        self.known_spot = self.confirmed_bite = self.cast_scene = self.last_bobber = None
+        self.cast_luck = None
+        self.pre_cast_bobbers = []
+        self.arrived = True
+        self.check_existing = False
+        return False
+
+    def visit_stall(self):
+        """Only enter a sale between catches, never midway through a cast."""
+        if self.simple or not self.auto_sell or self.sale_progress < SALE_AT:
+            return False
+        self.sale_interrupted = True
+        trip = Trip(self)
+        if self.biome == 'Current spot':
+            menu = trip.open_map()
+            place = menu and menu.get('current')
+            if (place,False) not in ROUTES or not trip.back_to_game():
+                self.report('Stopped · Could not confirm the return area')
+                return True
+            self.biome = place
+        self.report('Looking for the fish stall')
+        found = trip.find_stall()
+        if not found and trip.active() and trip.back_to_game():
+            self.report('Checking Ice Lake again')
+            self.stop.wait(3)
+            found = trip.find_stall()
+        completed = False
+        if found and trip.active():
+            completed = Merchant(trip).trade(dry_run=False)
+        if completed:
+            self.sale_progress = self.retry_sale_at = 0
+            # Favorites can remain in the bag. Don't repeat empty trips.
+            remaining = bag_count(self.capture()) if self.active() else None
+            self.last_count = remaining
+            self.unchanged = 0
+            self.sale_floor = max(SALE_AT, (remaining or 0) + 100)
+            self.bag_checked = self.caught
+            self.report('Sale complete')
+        elif not found:
+            self.retry_sale_at = self.caught + 10
+            self.report('Seller not found · Retrying after 10 catches')
+        else:
+            self.report('Stopped · Check the shop before restarting')
+            return True
+        if not trip.active() or not trip.back_to_game():
+            self.report('Stopped · Check Roblox before restarting')
+            return True
+        self.arrived = False
+        self.travel_started = False
+        self.route_phase = None
+        self.route_recoveries = self.route_failures = 0
+        self.sale_interrupted = False
+        self.check_existing = True
+        return False
+
+    def fish(self):
+        no_meter = 0
+        self.center_pointer()
+        while self.active():
+            frame = self.capture()
+            if self.recover_current_screen(frame):
+                self.line_out = False
+                self.retract_pending = self.verify_stowed = False
+                no_meter = 0
+                self.stop.wait(.02)
+                continue
+            if self.retract_pending:
+                self.retract_line(frame)
+                continue
+            if self.christmas.is_set():
+                if self.wait_for_lights(frame):
+                    continue
+            else:
+                self.next_idle_cast = None
+            if not self.rod_ready(frame):
+                self.stop.wait(.25)
+                continue
+            if self.check_existing:
+                self.check_existing = False
+                marker = None if centered_nameplate(frame) else linked_bite(frame)
+                if marker and self.active():
+                    self.stop.wait(.065)
+                    if self.active() and linked_bite(self.capture(), (marker[0], marker[1] + .035)):
+                        self.report('Resuming waiting bite')
+                        self.click(.05)
+                        self.finish_bite(marker)
+                        no_meter = 0
+                        continue
+                self.line_out = self.resume_line(frame)
+            if not self.line_out:
+                if self.auto_sell and self.bag_checked != self.caught:
+                    count = bag_count(frame)
+                    if count is not None:
+                        self.bag_checked = self.caught
+                        # A bag that stops growing may have reached a lower capacity.
+                        self.unchanged = self.unchanged+1 if count == self.last_count else 0
+                        self.last_count = count
+                        due = count >= self.sale_floor or (count > 0 and self.unchanged >= 5)
+                        if due and not self.stop.wait(.12) and self.active():
+                            if bag_count(self.capture()) == count:
+                                self.sale_progress = SALE_AT
+                                self.report(f'Bag · {count} fish')
+                if self.auto_sell and self.sale_progress >= SALE_AT and self.caught >= self.retry_sale_at:
+                    if self.visit_stall():
+                        return True
+                    continue
+                if self.biome != 'Current spot':
+                    if not self.arrived or (self.return_to_spot and self.recovery_attempts >= 3):
+                        no_meter = 0
+                        if self.travel_to_water():
+                            return True
+                        continue
+                    # A coastal location can show two different bodies of water.
+                    # The route's own target keeps casts on the selected side.
+                    self.aim = self.default_aim
+                    if self.recovery_attempts:
+                        # Vary cast distance on the same side of the dock.
+                        # Never switch from the local pool to the bay.
+                        scale = (.87, 1.06)[self.recovery_attempts % 2]
+                        self.aim = tuple(.5+(v-.5)*scale for v in self.default_aim)
+                else:
+                    if not self.simple and self.recovery_attempts and self.recover_spot(frame):
+                        continue
+                    if self.auto_aim and not self.recovery_attempts:
+                        self.aim = self.last_target or water_target(frame) or self.default_aim
+                self.attempt += 1
+                meter_seen, full_charge = self.cast(frame)
+                if not self.active():
+                    self.check_existing = True
+                    return False
+                if self.christmas.is_set() and time.localtime().tm_min >= 10:
+                    self.retract_pending = meter_seen
+                    continue
+                if not meter_seen:
+                    no_meter += 1
+                    if no_meter % 4 == 0 and rod_slot(self.capture()) is True:
+                        self.report('Checking rod · Resetting equipment')
+                        self.key(0x31,0x02)
+                        self.stop.wait(.4)
+                    self.report(self.prefix() + 'Checking rod after missed cast')
+                    # The input may have retrieved a previously cast line or
+                    # missed the charge during an animation. Inspect again first.
+                    self.stop.wait(min(3, .35 + .15 * no_meter))
+                    self.check_existing = True
+                    continue
+                no_meter = 0
+                bonus = '1.25× · ' if full_charge else ''
+                self.report(self.prefix() + bonus + 'Checking the line')
+            self.line_out = True
+            marker = self.wait_for_bite(BITE_TIMEOUT)
+            if not self.active():
+                self.check_existing = True
+                return False
+            self.line_out = False
+            if marker:
+                no_meter = 0
+                self.finish_bite(marker)
+            elif not self.retract_pending:
+                self.stop.wait(.18)
+            if self.diagnostics and (self.caught >= 2 or self.attempt >= 4):
+                return True
+        return False
+
+    def finish_bite(self, marker):
+        self.line_out = False
+        if self.reel():
+            self.confirmed_bite = marker
+            self.remember_spot()
+            self.collect()
+        else:
+            self.last_bobber = self.confirmed_bite = None
+            self.check_existing = True
+            self.stop.wait(.2)
+
+    def remember_spot(self):
+        self.recovery_attempts = self.steps = 0
+        if self.cast_scene is not None:
+            self.known_spot = self.cast_scene
+            self.last_target = self.aim
+
+    def resume_line(self, frame):
+        """Recognize an existing float on start or after switching windows."""
+        if self.line_out and luck_changed(self.cast_luck, luck_glyph(frame)) is True:
+            self.report(self.prefix() + 'Resuming cast')
+            return True
+        if centered_nameplate(frame):
+            return False
+        candidates = [p for p in bobber_blobs(frame)
+                      if .26 < p[0] < .87 and .14 < p[1] < .77 and line_to_player(frame, p)]
+        if not candidates:
+            return False
+        self.stop.wait(.18)
+        if not self.active():
+            return False
+        latest = self.capture()
+        settled = [p for p in bobber_blobs(latest)
+                   if any(near(p, q, .012, .02) for q in candidates) and line_to_player(latest, p)]
+        if len(settled) != 1 or rod_slot(latest) is not True or centered_nameplate(latest):
+            return False
+        if not self.line_out:
+            self.cast_luck = self.cast_scene = None
+            self.pre_cast_bobbers = []
+        self.last_bobber = settled[0]
+        self.report(self.prefix() + 'Following existing line')
+        return True
+
+    def recover_spot(self, frame):
+        """Re-aim first. Approach a visible shore only after repeated misses."""
+        if self.simple:
+            return False
+        scene = fishing_view(frame)
+        if self.known_spot is not None and self.recovery_attempts == 1:
+            if np.abs(scene - self.known_spot).mean() < 12:
+                self.aim = self.last_target
+                return False
+        target = water_target(frame)
+        if target is None:
+            self.aim = self.default_aim
+            self.report('Looking for open water · Retrying')
+            self.stop.wait(min(4, self.recovery_attempts * .65))
+            if not self.active() or rod_slot(self.capture()) is not True:
+                return True
+            return False
+        self.aim = target
+        self.last_target = None
+        self.confirmed_bite = None
+        self.last_bobber = None
+        if (not self.approach or self.steps >= 2 or self.recovery_attempts < 2
+                or self.recovery_attempts % 2 or not self.active()):
+            return False
+        x,y = target
+        if abs(x-.5) > .18 or y >= .40 or centered_nameplate(frame) is False:
+            return False
+        self.report('Checking a short step toward water')
+        self.steps += 1
+        self.recovery_attempts += 1
+        self.key(0x57, 0x11, .14)
+        if self.stop.wait(.35) or not self.active():
+            return True
+        after = self.capture()
+        if rod_slot(after) is True:
+            closer = water_target(after)
+            if closer and abs(closer[0]-x) < .1 and closer[1] > y+.01:
+                self.aim = closer
+            else:
+                self.report('No closer water · Stepping back')
+                self.key(0x53, 0x1f, .14)
+                self.steps = 2
+                self.stop.wait(.35)
+        return True
+
+    def wait_for_lights(self, frame):
+        now = time.monotonic()
+        clock = time.localtime()
+        starting = self.next_idle_cast is None
+        if clock.tm_min < 10:
+            if not starting:
+                # Don't inherit a stale standby line at the top of the hour.
+                self.check_existing = True
+                self.next_idle_cast = None
+                if self.standby_line(frame):
+                    return True
+            self.next_idle_cast = None
+            return False
+        if starting:
+            self.next_idle_cast = now + 300
+        if starting or self.check_existing or now >= self.next_idle_cast:
+            self.check_existing = False
+            if self.standby_line(frame):
+                return True
+        if now >= self.next_idle_cast and self.rod_ready(frame):
+            self.report('Christmas mode · Five-minute idle cast')
+            seen, _ = self.cast(frame)
+            self.next_idle_cast = time.monotonic() + (300 if seen else 15)
+            self.retract_pending = seen
+            if seen:
+                self.stop.wait(.55)
+            return True
+        remaining = max(0, int(self.next_idle_cast - now))
+        self.report(f'Christmas mode · Waiting for {(clock.tm_hour + 1) % 24:02d}:00 · Idle cast in {remaining // 60}:{remaining % 60:02d}')
+        self.stop.wait(.2 if clock.tm_min == 59 else 1)
+        return True
+
+    def standby_line(self, frame):
+        if rod_slot(frame) is not True or centered_nameplate(frame):
+            return False
+        if self.line_out or self.resume_line(frame) or linked_bite(frame):
+            self.report('Retrieving previous cast')
+            self.line_out = False
+            self.retract_pending = True
+            self.verify_stowed = False
+            return True
+        return False
+
+    def retract_line(self, frame):
+        slot = rod_slot(frame)
+        if slot is False:
+            self.retract_pending = self.verify_stowed = False
+            self.stow_checks = 0
+            return
+        if slot is None:
+            self.stop.wait(.2)
+            return
+        if self.verify_stowed:
+            if time.monotonic() - self.last_equip >= 1.2:
+                if self.stow_checks >= 2:
+                    # A mistaken line detection can make the first click
+                    # cast instead. The equip key is ignored with a line out.
+                    self.verify_stowed = False
+                    self.stow_checks = 0
+                    return
+                self.report('Confirming retrieval · Putting rod away')
+                self.key(0x31, 0x02)
+                self.last_equip = time.monotonic()
+                self.stow_checks += 1
+            self.stop.wait(.2)
+            return
+        x0, y0, x1, y1 = bounds(self.hwnd)
+        self.move((x0 + x1) // 2, (y0 + y1) // 2)
+        if not self.active():
+            return
+        # Check for the same newly landed float after clicking. A neighbor's
+        # float already visible before our cast is excluded by locate_bobber.
+        tracks = []
+        now = time.monotonic()
+        self.locate_bobber(frame, tracks, now)
+        self.stop.wait(.3)
+        if not self.active():
+            return
+        before = self.capture()
+        bobber = self.locate_bobber(before, tracks, time.monotonic())
+        self.report('Clicking to retract the line')
+        self.verify_stowed = True
+        self.click(.07)
+        self.stop.wait(.85)
+        if not self.active():
+            return
+        after = self.capture()
+        float_gone = bobber is not None and not any(
+            near(blob, bobber, .012, .02) for blob in bobber_blobs(after))
+        camera_returned = False
+        if self.cast_scene is not None:
+            before_error = np.abs(fishing_view(before) - self.cast_scene).mean()
+            after_error = np.abs(fishing_view(after) - self.cast_scene).mean()
+            camera_returned = after_error + 2 < before_error * .65
+        if float_gone or camera_returned:
+            self.retract_pending = self.verify_stowed = False
+            self.stow_checks = 0
+
+    def rod_ready(self, frame):
+        slot = rod_slot(frame)
+        if slot is None:
+            self.report('Waiting for rod slot to appear')
+            return False
+        if slot:
+            return True
+        self.line_out = False
+        # A stowed rod cannot have a live line. Avoid adopting a neighbor's
+        # float during the equip animation.
+        self.check_existing = False
+        if time.monotonic() - self.last_equip >= 1.2:
+            self.report('Equipping fishing rod')
+            self.key(0x31, 0x02)
+            self.last_equip = time.monotonic()
+        return False
+
+    def recover_current_screen(self, frame):
+        if not self.active():
+            return False
+        if rod_slot(frame) is None and self.close_menu(frame):
+            return True
+        if self.collect_pending or catch_dialog(frame):
+            self.collect()
+            return True
+        elif crate_prompt(frame):
+            self.open_crate()
+            return True
+        elif reel_positions(frame):
+            if self.reel():
+                self.remember_spot()
+                self.collect()
+            return True
+        return False
+
+    def close_menu(self, frame):
+        if self.biome != 'Current spot' and travel_ui(frame):
+            # The tall full-screen Travel panel has a narrower header than
+            # some other menus. Resume after switching away mid-navigation.
+            if self.active() and time.monotonic() - self.last_menu >= 2:
+                self.center_pointer()
+                if self.active() and travel_ui(self.capture()):
+                    self.report('Closing Travel · Checking location')
+                    self.key(0x54,0x14,.085)
+                    self.last_menu = time.monotonic()
+                    self.stop.wait(.4)
+                    self.check_existing = True
+            return True
+        point = menu_close_button(frame)
+        if point is None:
+            return False
+        self.report('Fishing controls covered · Checking menu')
+        self.stop.wait(.25)
+        if not self.active() or time.monotonic() - self.last_menu < 2:
+            return True
+        box = bounds(self.hwnd)
+        latest = self.capture()
+        if menu_close_button(latest) != point or rod_slot(latest) is not None:
+            return True
+        self.move(box[0] + point[0], box[1] + point[1])
+        if not self.active() or bounds(self.hwnd) != box:
+            return True
+        # The game enlarges some close controls on hover.
+        after = self.capture()
+        valid = menu_close_button(after) == point
+        if not valid:
+            valid = any(ui and ui['x'] == point for ui in (stall_ui(after), travel_ui(after)))
+        if valid and self.active() and bounds(self.hwnd) == box:
+            self.click(.06)
+            self.last_menu = time.monotonic()
+            self.stop.wait(.4)
+            self.center_pointer()
+            self.check_existing = True
+        return True
+
+    def cast(self, frame):
+        if not self.active():
+            return False, False
+        x0, y0, x1, y1 = bounds(self.hwnd)
+        scene = fishing_view(frame)
+        if self.cast_scene is not None:
+            # Compare the world above the avatars before each cast. If the view
+            # changed a lot, the player moved, so forget the learned spots.
+            difference = np.abs(scene[:16] - self.cast_scene[:16]).max(axis=2)
+            if np.median(difference) > 30:
+                self.confirmed_bite = None
+                self.last_bobber = None
+        self.cast_scene = scene
+        self.cast_luck = luck_glyph(frame)
+        self.last_bobber = None
+        # Remember every orange blob before casting. Our bobber is the new one.
+        self.pre_cast_bobbers = bobber_blobs(frame)
+        self.move(x0 + round((x1 - x0) * self.aim[0]), y0 + round((y1 - y0) * self.aim[1]))
+        if self.active():
+            # Roblox sometimes keeps the previous world ray after SetCursorPos.
+            mouse(1, 1, 0, 0, 0)
+            self.stop.wait(.075)
+        self.report(self.prefix() + 'Charging cast')
+        return self.charge((x0, y0, x1, y1))
+
+    def locate_bobber(self, rgb, tracks, now):
+        """Find our own bobber: a new orange blob since the cast that has stopped moving."""
+        fresh = [blob for blob in bobber_blobs(rgb)
+                 if not any(near(blob, old, .012, .02) for old in self.pre_cast_bobbers)]
+        updated, settled, matched = [], [], set()
+        for blob in fresh:
+            match = next((track for track in tracks if near(blob, track, .01, .015)), None)
+            first_seen = match[2] if match else now
+            if match:
+                matched.add(id(match))
+            updated.append((blob[0], blob[1], first_seen, now))
+            if now - first_seen >= .25:
+                settled.append(blob)
+        # Small, far bobbers can flicker out of a frame or two; keep them briefly.
+        updated += [track for track in tracks if id(track) not in matched and now - track[3] < .6]
+        tracks[:] = updated
+        # Casts follow the camera, so the bobber lands in the middle band of the
+        # view (seen between 30% and 75% down the screen in saved casts).
+        ax, ay = self.aim
+        # On an overhead cast the camera may swing round behind the player.
+        if ay > .5 or abs(ax - .5) > .20:
+            connected = [blob for blob in settled if .24 < blob[0] < .8 and
+                         .11 < blob[1] < .58 and line_to_player(rgb, blob)]
+            if len(connected) == 1:
+                return connected[0]
+        settled = [blob for blob in settled if abs(blob[0] - ax) <= .25 and -.35 <= blob[1] - ay <= .4]
+        if len(settled) == 1:
+            return settled[0]
+        if settled and self.last_bobber:
+            close = [blob for blob in settled if near(blob, self.last_bobber, .05, .06)]
+            if len(close) == 1:
+                return close[0]
+        if len(settled) > 1:
+            linked = [blob for blob in settled if line_to_player(rgb, blob)]
+            if len(linked) == 1:
+                return linked[0]
+            if linked:
+                return None
+            ranked = sorted(settled, key=lambda blob: (blob[0] - ax) ** 2 + ((blob[1] - ay) * .6) ** 2)
+            first = (ranked[0][0] - ax) ** 2 + ((ranked[0][1] - ay) * .6) ** 2
+            second = (ranked[1][0] - ax) ** 2 + ((ranked[1][1] - ay) * .6) ** 2
+            if second > 4 * first:
+                return ranked[0]
+        return None
+
+    def wait_for_bite(self, timeout):
+        box = bounds(self.hwnd)
+        width, height = box[2] - box[0], box[3] - box[1]
+        cast_started = time.monotonic()
+        deadline = cast_started + timeout
+        views = deque()
+        camera_until = 0
+        previous_marker = None
+        bobber = self.last_bobber
+        adopted = bobber is not None and self.cast_scene is None
+        next_check = 0
+        lost_since = None
+        landed = False
+        boosted = False
+        next_prompt_check = 1.0 if adopted else 1.8
+        waiting_marker = None
+        tracks = []
+        last_scan = 0
+        bobber_missing_since = None
+        index = 0
+        with ScreenCapture(box) as capture:
+            while self.active() and time.monotonic() < deadline:
+                if self.christmas.is_set() and time.localtime().tm_min >= 10:
+                    self.retract_pending = True
+                    return False
+                rgb = np.ascontiguousarray(capture.read())
+                now = time.monotonic()
+                elapsed = now - cast_started
+                view = fishing_view(rgb)
+                while len(views) > 1 and now - views[1][0] >= .5:
+                    views.popleft()
+
+                if now >= next_check:
+                    next_check = now + .24
+                    if bounds(self.hwnd) != box:
+                        self.check_existing = True
+                        return False
+                    slot = rod_slot(rgb)
+                    if reel_positions(rgb):
+                        return bobber or self.confirmed_bite or self.aim
+                    if slot is not True:
+                        if catch_dialog(rgb) or crate_prompt(rgb) or slot is False:
+                            self.report('Fishing interrupted · Checking controls')
+                            return False
+                        if elapsed > 1.2:
+                            return False
+                    bonus = luck_changed(self.cast_luck, luck_glyph(rgb))
+                    error = np.abs(view - self.cast_scene).mean() if self.cast_scene is not None else None
+                    if elapsed >= .55 and bonus is True:
+                        boosted = True
+                    if not landed and (boosted or bobber is not None):
+                        landed = True
+                        self.report(self.prefix() + 'Line out · Waiting for a bite')
+                    if elapsed >= next_prompt_check:
+                        # A bite can already be waiting when we refocus, or its
+                        # short camera pull may have happened between frames.
+                        prompt = linked_bite(rgb, bobber)
+                        if not prompt and bobber is None and boosted and elapsed >= 2.5:
+                            # A stationary marker can survive loss of both float and line.
+                            roi = (.18*width, 0, .86*width, .83*height)
+                            p = own_marker(bite_markers(rgb, roi), (width,height), self.confirmed_bite)
+                            if p and (self.confirmed_bite or abs(p[0]-.5) < .17):
+                                prompt = p
+                        if not prompt and bobber is not None and elapsed > 2.5:
+                            prompt = linked_bite(rgb)
+                        if prompt and waiting_marker and near(prompt, waiting_marker, .035, .055):
+                            self.report('Hooking waiting bite')
+                            self.click(.05)
+                            return prompt
+                        waiting_marker = prompt
+                        next_prompt_check = elapsed + (.12 if prompt else .38)
+                    # Require sustained evidence of idle. Brief disappearance
+                    # during a bite or a change to a temporary luck buff is normal.
+                    centered = elapsed > 1.65 and bonus is not True and centered_nameplate(rgb)
+                    returned = centered or (error is not None and error < 10 and bonus is not True)
+                    lost = boosted and bonus is False and (returned or bobber_missing_since is not None)
+                    missed = elapsed > 1.65 and returned and not boosted and (not adopted or centered)
+                    if lost or missed:
+                        if lost_since is None:
+                            lost_since = now
+                        if now - lost_since >= .55:
+                            self.recovery_attempts += 1
+                            self.last_bobber = None
+                            self.report('Line returned · Finding water')
+                            return False
+                    else:
+                        lost_since = None
+                if bobber is None and elapsed >= .6 and now - last_scan >= .15:
+                    last_scan = now
+                    bobber = self.locate_bobber(rgb, tracks, now)
+                    if bobber:
+                        self.last_bobber = bobber
+                        self.report(self.prefix() + 'Bobber locked · Waiting for a bite')
+
+                bobber_gone = False
+                if bobber is not None:
+                    # Follow the bobber as it drifts; notice when the fish pulls it under.
+                    bx, by = round(bobber[0] * width), round(bobber[1] * height)
+                    rx, ry = round(width * .03), round(height * .04)
+                    patch = rgb[max(0, by - ry):by + ry, max(0, bx - rx):bx + rx]
+                    orange = float_pixels(patch)
+                    if np.count_nonzero(orange) >= 8:
+                        ys, xs = np.nonzero(orange)
+                        bobber = ((max(0, bx - rx) + xs.mean()) / width,
+                                  (max(0, by - ry) + ys.mean()) / height)
+                        bobber_missing_since = None
+                    else:
+                        bobber_missing_since = bobber_missing_since or now
+                        bobber_gone = now - bobber_missing_since >= .12
+
+                marker = None
+                if elapsed >= .8:
+                    moving = shifted = False
+                    if views and now - views[0][0] >= .20:
+                        moving = local_bite_motion(view, views[0][1])
+                    if moving:
+                        shifted = camera_shift(view, views[0][1])
+                        if self.confirmed_bite is not None or shifted:
+                            camera_until = now + .35
+                    if bobber is not None:
+                        # Fast path: look only right above our own bobber even without
+                        # a detectable camera jerk. This also accepts
+                        # "!" markers with unusual rim colors.
+                        bx, by = bobber[0] * width, bobber[1] * height
+                        roi = (bx - width * .07, by - height * .40, bx + width * .07, by + height * .05)
+                        candidates = [(x / width, y / height)
+                                      for x, y in bite_markers(rgb, roi, broad=True)]
+                        candidates = [point for point in candidates if above_bobber(point, bobber)]
+                        marker = candidates[0] if candidates else None
+                        if marker is None and bobber_gone and shifted and boosted and bonus is True and (
+                                luck_changed(self.cast_luck, luck_glyph(rgb)) is True):
+                            # Our bobber was pulled under while the camera jerked:
+                            # this is our bite even if the "!" was not recognized.
+                            marker = previous_marker = bobber
+                    if marker is None and bobber is None and now <= camera_until:
+                        # Backup path (bobber hidden behind a player, or not found):
+                        # a single "!" on screen during a real camera pull.
+                        marker = own_marker(bite_markers(rgb), (width, height), self.confirmed_bite)
+                    if (marker and previous_marker and abs(marker[0] - previous_marker[0]) < .035
+                            and abs(marker[1] - previous_marker[1]) < .055):
+                        self.click(.05)
+                        self.report('Bite detected')
+                        self.save(rgb, f'{self.attempt}-bite.png')
+                        return marker
+                    previous_marker = marker
+                views.append((now, view))
+                if self.diagnostics and index % 3 == 0:
+                    self.save(rgb, f'{self.attempt}-wait-{index:03d}.jpg', quality=82)
+                index += 1
+                self.stop.wait(.018)
+        if self.active():
+            # One last check before retracting a late bite.
+            frame = self.capture()
+            if reel_positions(frame):
+                return bobber or self.aim
+            if rod_slot(frame) is True:
+                prompt = linked_bite(frame,bobber)
+                if prompt and self.active():
+                    self.click(.05)
+                    return prompt
+            self.report('Line timed out · Resetting cast')
+            self.retract_pending = (boosted or adopted or bobber is not None) and lost_since is None
+            # A slow bite on a verified line isn't evidence we're off the bank.
+            if self.retract_pending:
+                self.recovery_attempts = 0
+            else:
+                self.recovery_attempts += 1
+        return False
+
+    def charge(self, box):
+        samples = []
+        release_frame = None
+        full_charge = False
+        x0, y0, x1, y1 = box
+        center = (x0 + x1) // 2
+        height = y1 - y0
+        meter_box = (center - 150, y0 + round(height * .45),
+                     center + 150, y0 + round(height * .81))
+        with ScreenCapture(meter_box) as capture:
+            self.press()
+            try:
+                started = time.monotonic()
+                saw_meter_fill = meter_started = False
+                while self.active() and time.monotonic() - started < 2.2:
+                    pixels = capture.read()
+                    fill, gold = charge_meter(pixels)
+                    elapsed = time.monotonic() - started
+                    if self.diagnostics:
+                        samples.append((elapsed, fill, gold))
+                    if saw_meter_fill and gold >= 100:
+                        full_charge = True
+                        if self.diagnostics:
+                            release_frame = pixels.copy()
+                        break
+                    saw_meter_fill = saw_meter_fill or fill >= 55
+                    meter_started = meter_started or fill >= 4
+                    # The meter normally shows within ~0.05 s and is well filled by ~0.35 s.
+                    # If it is not there, let go quickly and try again.
+                    if not saw_meter_fill and (elapsed >= .8 or (not meter_started and elapsed >= .3)):
+                        break
+                    self.stop.wait(.003)
+            finally:
+                self.release()
+            if self.diagnostics and self.active():
+                if release_frame is not None:
+                    Image.fromarray(release_frame).save(self.diagnostics / f'{self.attempt}-ready.png')
+                (self.diagnostics / f'{self.attempt}-charge.txt').write_text(
+                    '\n'.join(f'{elapsed:.3f} {fill} {gold}' for elapsed, fill, gold in samples), encoding='utf-8')
+        return saw_meter_fill, full_charge
+
+    def reel(self):
+        started = time.monotonic()
+        history = deque()
+        last_seen = None
+        notes = []
+        end_frame = None
+        x0, y0, x1, y1 = bounds(self.hwnd)
+        # The reel bar sits in the left 58% of the window; capturing only that
+        # part makes each control step faster.
+        with ScreenCapture((x0, y0, x0 + int((x1 - x0) * .6), y1)) as capture:
+            try:
+                while self.active() and time.monotonic() - started < 28:
+                    frame = capture.read()
+                    now = time.monotonic()
+                    positions = reel_positions(frame, x1 - x0)
+                    if positions:
+                        target, bobber = positions
+                        if last_seen is None:
+                            self.report('Reeling')
+                        if last_seen is None or now - last_seen > .13:
+                            history.clear()
+                        last_seen = now
+                        history.append((now, bobber))
+                        while len(history) > 2 and now - history[1][0] >= .055:
+                            history.popleft()
+                        oldest, old_bobber = history[0]
+                        motion = (bobber - old_bobber) / max(.04, now - oldest)
+                        lead = min(42., max(-42., motion * .14))
+                        if bobber + lead > target + (0 if self.held else 2):
+                            self.press()
+                        else:
+                            self.release()
+                    elif last_seen is not None and now - last_seen > .16:
+                        self.release()
+                        # Leave as soon as the result screen shows instead of
+                        # always waiting out the full timeout.
+                        if now - last_seen > .65:
+                            return self.active()
+                        full = self.capture()
+                        if catch_dialog(full) or crate_prompt(full):
+                            if self.diagnostics:
+                                end_frame = full
+                            return self.active()
+                    elif last_seen is None and now - started > 2.3:
+                        return False
+                    if self.diagnostics:
+                        notes.append(f'{now - started:.3f}: {positions} held={self.held}')
+                    self.stop.wait(.005)
+            finally:
+                self.release()
+                if self.diagnostics:
+                    (self.diagnostics / f'{self.attempt}-reel.txt').write_text('\n'.join(notes), encoding='utf-8')
+                    if end_frame is not None:
+                        Image.fromarray(end_frame).save(self.diagnostics / f'{self.attempt}-reel-end.png')
+        return False
+
+    def wait_for(self, condition, timeout, step=.015):
+        deadline = time.monotonic() + timeout
+        while self.active() and time.monotonic() < deadline:
+            frame = self.capture()
+            if condition(frame):
+                return frame
+            self.stop.wait(step)
+        return None
+
+    def collect(self):
+        self.collect_pending = True
+        started = time.monotonic()
+        next_click = started
+        result_seen = False
+        visible_since = None
+        while self.active():
+            frame = self.capture()
+            now = time.monotonic()
+            if rod_slot(frame) is None and self.close_menu(frame):
+                self.collect_pending = False
+                return False
+            if crate_prompt(frame):
+                if self.open_crate():
+                    result_seen = True
+                    break
+                return False
+            card = catch_dialog(frame)
+            if now - started > 16:
+                self.collect_pending = False
+                self.report('Checking for fishing controls')
+                return False
+            if card or rod_slot(frame) is None:
+                visible_since = None
+                if card or now - started >= .65:
+                    result_seen = True
+                if now >= next_click and (card or .8 <= now - started <= 12):
+                    x0, y0, x1, y1 = bounds(self.hwnd)
+                    self.move((x0 + x1) // 2, (y0 + y1) // 2)
+                    check = self.capture()
+                    if self.active() and not crate_prompt(check) and (catch_dialog(check) or rod_slot(check) is None):
+                        self.save(frame, f'{self.attempt}-catch.png')
+                        self.click(.06)
+                    next_click = time.monotonic() + .75
+            else:
+                if visible_since is None:
+                    visible_since = now
+                if result_seen and now - visible_since >= .18:
+                    break
+                if not result_seen and now - started >= 3.5:
+                    self.collect_pending = False
+                    self.report('Fishing controls ready · Casting again')
+                    return False
+            self.stop.wait(.025)
+        if not self.active():
+            return False
+        self.collect_pending = False
+        self.caught += 1
+        if self.arrived:
+            self.travel_started = False
+            self.route_phase = None
+            self.route_recoveries = 0
+        if self.auto_sell:
+            self.sale_progress += 1
+        if self.diagnostics:
+            self.save(self.capture(), f'{self.attempt}-bagged.png')
+        self.report(f'Caught {self.caught}')
+        return True
+
+    def open_crate(self):
+        if not self.open_crates:
+            self.report('Waiting for you to open the crate')
+            while self.active() and (not self.open_crates):
+                self.stop.wait(.15)
+                if self.active() and not crate_prompt(self.capture()):
+                    return True
+            if not self.active():
+                return False
+        self.report('Opening crate · Pressing E')
+        self.key(0x45, 0x12)
+        if self.wait_for(lambda rgb: not crate_prompt(rgb), 2.5) is not None:
+            if self.diagnostics and self.active():
+                self.save(self.capture(), f'{self.attempt}-crate-opened.png')
+            self.report('Crate opened')
+            return True
+        if self.active():
+            self.report('Crate prompt stayed open')
+        return False
+
+
+
+
+
+# Stall Detector
+"""Read the game shop from a Roblox client RGB frame. No input is sent."""
+from PIL import Image
+import numpy as np
+from scipy import ndimage
+
+
+# Each signature is the packed 24-by-8 foreground of the named text.
+_STALL_WORDS = {
+    'Shop / Sell': '0000009004869ac4de7d843ebd883fc2c84b008000008000',
+    'E': 'fffffef80000f80000fffff07800007800007800007ffff8',
+    'Buy': '7e0000c60240fe6363c36336cf3f1c78100c000018000030',
+    'Sell': '3c00cce600ccc030ccf87ccc0edccc03f0ccc746dffe7c7f',
+    'Add all': '21980a71981e51987ed7b8fef5d8be95d8be9dd8bf8fb8ff',
+    'Add duplicates': '148010d48010fdfbfffdeb7dfdff7514d425000000000000',
+    'SELLING': 'ff9397ff93df9993dcfd93fb7d93fbb993bdffffbfffff97',
+    'YOURS': '9b93e7dff3fff6f39c7473fe6473f766d3fd67debf638c96',
+    'Close': 'f0000fff00ffffc3ff0ffff00ffff0ffc3ffff00fff0000f',
+    'Take all back': 'c00002480c02400c025b3cbf6d3c7b6f307b6b3cbb59bcbe',
+    'Take': 'fc02007c060010020010f24e11339b113bde113a4910fa4f',
+    'Sell batch': '7e00c8c000ccc018cc7e64c8077cc80360ccc666dd7c3c7f',
+}
+
+
+def _stall_word(ink, word):
+    yy, xx = np.nonzero(ink)
+    if len(xx) < 6:
+        return False
+    text = ink[yy.min():yy.max() + 1, xx.min():xx.max() + 1]
+    image = Image.fromarray(text.astype(np.uint8) * 255)
+    bits = np.asarray(image.resize((24, 8), Image.Resampling.BOX)) > 82
+    expected = np.unpackbits(np.frombuffer(bytes.fromhex(_STALL_WORDS[word]), np.uint8))
+    return bool(np.count_nonzero(bits.ravel() != expected) <= 42)
+
+
+def has_shop_prompt(rgb):
+    h, w = rgb.shape[:2]
+    top = round(h * .47)
+    patch = rgb[top:round(h * .91)]
+    r, g, b = patch.transpose(2, 0, 1)
+    light = (r > 235) & (g > 225) & (b > 200)
+    for rows, cols in ndimage.find_objects(ndimage.label(light)[0]):
+        width, height = cols.stop - cols.start, rows.stop - rows.start
+        if height < 30 or not 2.7 < width / height < 6.3:
+            continue
+        if abs(cols.start + cols.stop - w) > .06 * w or light[rows, cols].mean() < .58:
+            continue
+        tile = np.asarray(Image.fromarray(patch[rows, cols]).resize((574, 135)))
+        title = tile[16:123, 120:447].max(axis=2) < 130
+        key = tile[41:96, 487:537].min(axis=2) > 160
+        icon = tile[24:111, 29:115]
+        gold = (icon[:, :, 0] > 194) & (icon[:, :, 1] > 115) & (icon[:, :, 2] < 142)
+        if gold.mean() > .2 and _stall_word(title, 'Shop / Sell') and _stall_word(key, 'E'):
+            return True
+    return False
+
+
+def _sell_tab_center(ink):
+    # The stall name moves the tab group. Locate the two rendered words
+    # first, then verify their spacing and labels independently.
+    occupied = ndimage.binary_closing(ink[28:89].any(axis=0), np.ones(12, bool))
+    spans = ndimage.find_objects(ndimage.label(occupied)[0])
+    centers = [(s.start + s.stop) // 2 for s, in spans if 42 <= s.stop - s.start <= 65]
+    for buy in centers:
+        if not 310 < buy < 590 or not _stall_word(ink[24:91, buy-36:buy+36], 'Buy'):
+            continue
+        for sell in centers:
+            if 224 <= sell - buy <= 242 and _stall_word(ink[24:89, sell-36:sell+36], 'Sell'):
+                return sell
+    return None
+
+
+def stall_ui(rgb):
+    h, w = rgb.shape[:2]
+    r, g, b = rgb.transpose(2, 0, 1)
+    light = (r > 235) & (g > 218) & (b > 182)
+    for rows, cols in ndimage.find_objects(ndimage.label(light)[0]):
+        width, height = cols.stop - cols.start, rows.stop - rows.start
+        if width < w * .48 or height < h * .45 or abs(cols.start + cols.stop - w) > .04 * w:
+            continue
+        # Use panel-relative positions so desktop scaling and window moves
+        # cannot move a click away from the verifying label.
+        panel = np.asarray(Image.fromarray(rgb[rows, cols]).resize((1604, 786)))
+        ink = panel.max(axis=2) < 135
+        sell_tab = _sell_tab_center(ink)
+        if sell_tab is None or not _stall_word(ink[32:82, 1522:1572], 'Close'):
+            continue
+
+        def point(x, y):
+            return (cols.start + round(x * width / 1604), rows.start + round(y * height / 786))
+
+        selected = (_stall_word(ink[116:169, 21:154], 'YOURS') and
+                    _stall_word(ink[115:168, 806:972], 'SELLING'))
+        add_all = (selected and _stall_word(ink[120:163, 405:517], 'Add all') and
+                   _stall_word(ink[120:163, 569:759], 'Add duplicates'))
+        stock = selected and ink[200:344, 48:255].mean() > .01
+        batch = selected and ink[200:344, 833:1040].mean() > .01
+        # Hovering over the button can hide the last word with the game cursor.
+        take_back = batch and (_stall_word(ink[120:163, 1370:1550], 'Take all back') or
+                               _stall_word(ink[120:163, 1370:1450], 'Take'))
+        button = panel[667:735, 832:1562]
+        green = np.abs(button.astype(np.int16) - [176, 218, 204]).max(axis=2) < 28
+        label = button.max(axis=2) < 105
+        start = int(label.any(axis=0).argmax())
+        coin = (button[:, :, 0] > 201) & (button[:, :, 2] < 132)
+        ready = (batch and take_back and green.mean() > .60 and coin.sum() > 60 and
+                 _stall_word(label[:, start:start + 58], 'Sell batch'))
+        return {'x': point(1547, 56), 'tab': point(sell_tab, 57), 'scale': width / 1604,
+                'add': point(460, 141) if add_all else None,
+                'sell': point(1194, 701) if selected else None,
+                'take_back': point(1460, 141) if take_back else None,
+                'selected': selected, 'ready': bool(ready),
+                'stock': bool(stock), 'batch': bool(batch)}
+    return None
+
+
+# Map Detector
+import numpy as np
+from scipy import ndimage
+
+
+def travel_ui(rgb):
+    """Read Travel rows from their paired plate/icon colors and visible Go buttons."""
+    palettes = {
+        'Your house': ((214, 160, 112), (150, 90, 45)),
+        'Town': ((232, 194, 122), (192, 86, 47)),
+        'Creek woods': ((127, 176, 105), (62, 125, 70)),
+        'The marsh': ((143, 163, 122), (107, 127, 58)),
+        'The beach': ((230, 211, 163), (42, 127, 154)),
+        'Crystal cave': ((127, 214, 232), (122, 90, 194)),
+        'Ice lake': ((191, 227, 242), (79, 134, 184)),
+    }
+    red, green, blue = rgb.transpose(2, 0, 1)
+    cream = (red >= 238) & (green >= 226) & (blue >= 205) & (blue <= 229)
+    gold = (red >= 238) & (green >= 205) & (green <= 222) & (blue >= 141) & (blue <= 160)
+    lucky = (red >= 238) & (green >= 210) & (green <= 230) & (blue >= 110) & (blue <= 132)
+    rows = {}
+    labels, _ = ndimage.label(cream | gold | lucky)
+    for ys, xs in ndimage.find_objects(labels):
+        h, w = ys.stop - ys.start, xs.stop - xs.start
+        if h < 24 or not 4.5 < w / h < 11 or xs.start < h * 1.3:
+            continue
+        plate = rgb[ys, xs.start - round(1.3 * h):xs.start].astype(np.int16)
+        for name, (background, icon) in palettes.items():
+            if (np.abs(plate - background).max(axis=2) <= 16).mean() < .42:
+                continue
+            if (np.abs(plate - icon).max(axis=2) <= 18).mean() > .025:
+                rows[name] = (ys, xs)
+                break
+    if len(rows) < 3:
+        return None
+
+    height = round(float(np.median([ys.stop - ys.start for ys, _ in rows.values()])))
+    right = max(xs.stop for _, xs in rows.values())
+    top = min(ys.start for ys, _ in rows.values())
+    if ('Your house' not in rows and 'Town' in rows and rows['Town'][0].start == top
+            and max(xs.start for _,xs in rows.values())-min(xs.start for _,xs in rows.values()) < .2*height):
+        # The cursor or hover styling can split the house row in the
+        # single-column full-screen menu. Infer its top from the row spacing.
+        spacing = sorted(ys.start for ys,_ in rows.values())[1] - top
+        if height <= spacing <= 1.25*height:
+            top -= spacing
+    # Find the small circular close control above the rightmost card.
+    left, upper = max(0, right - height), max(0, top - round(height * 1.3))
+    head = rgb[upper:top, left:right + height // 2]
+    r, g, b = head.transpose(2, 0, 1)
+    dark = (r < 106) & (g < 128) & (b < 180)
+    labels, _ = ndimage.label(dark, np.ones((3, 3), dtype=bool))
+    close = None
+    for ys, xs in ndimage.find_objects(labels):
+        h, w = ys.stop - ys.start, xs.stop - xs.start
+        if not (.53 * height < h < .8 * height and .88 < w / h < 1.12):
+            continue
+        cx, cy = left + (xs.start + xs.stop) // 2, upper + (ys.start + ys.stop) // 2
+        if abs(cx - right) < height * .4 and .45 * height < top - cy < .85 * height:
+            close = (cx, cy)
+            break
+    if close is None:
+        return None
+
+    current, places = None, {}
+    for name, (ys, xs) in rows.items():
+        h = ys.stop - ys.start
+        if gold[ys, xs].mean() > .65:
+            current = name
+            continue
+        if name == 'Your house':
+            continue
+        # A hover halo can break the cream strip at the button's edge. Read
+        # the full column width from the aligned plates before locating teal.
+        edge = max(col.stop for _, col in rows.values() if abs(col.start - xs.start) < h * .2)
+        left = edge - 2 * h
+        button_area = rgb[ys, left:edge]
+        r, g, b = button_area.transpose(2, 0, 1)
+        teal = (r < 85) & (g > 105) & (g < 166) & (b >= 104) & (b < 193)
+        # Lucky Waters uses a yellow card for both the current and a remote
+        # destination. A visited one has the small "you are here" caption.
+        if current is None and lucky[ys, xs].mean() > .65 and teal.mean() < .03:
+            caption = (r < 180) & (g < 158) & (b < 163)
+            middle = caption[h // 3:2 * h // 3, h // 2:-h // 5]
+            if middle.any(axis=0).mean() > .4:
+                current = name
+        labels, _ = ndimage.label(teal)
+        for by, bx in ndimage.find_objects(labels):
+            bh, bw = by.stop - by.start, bx.stop - bx.start
+            if not (.57 * h < bh < .82 * h and 1.45 < bw / bh < 1.85):
+                continue
+            cx, cy = (bx.start + bx.stop) // 2, (by.start + by.stop) // 2
+            if abs(cy - h / 2) > h * .1 or teal[by, bx].mean() < .62:
+                continue
+            # Require pale Go lettering surrounded on both sides by the teal fill.
+            lettering = button_area[cy - bh // 4:cy + bh // 4, cx - bw // 4:cx + bw // 4]
+            if (lettering.min(axis=2) >= 170).mean() < .12:
+                continue
+            places[name] = (left + cx, ys.start + cy)
+            break
+    return {'x': close, 'current': current, 'places': places}
+
+
+# Compass
+import numpy as np
+from PIL import Image
+from scipy import ndimage
+
+
+def compass_signature(rgb):
+    """Terrain colors, local contrast and oriented edges around a Travel spawn."""
+    height, width = rgb.shape[:2]
+    size = (round(width * 240 / height), 240)
+    small = Image.fromarray(rgb).resize(size, Image.Resampling.BOX)
+    pixels = np.asarray(small, dtype=np.float32)
+    h, w = pixels.shape[:2]
+    red, green, blue = ndimage.gaussian_filter(pixels, (2.5, 2.5, 0)).transpose(2, 0, 1)
+    light = .30 * red + .55 * green + .15 * blue
+    # With the overhead camera, the terrain under the avatar rotates around a
+    # point slightly below the center of the window.
+    radius = h * np.geomspace(.108, .55, 20)[:, None]
+    angles = np.arange(180) * (2 * np.pi / 180)
+    x = (w - 1) / 2 + radius * np.cos(angles)
+    y = (h - 1) / 2 + .015 * h + radius * np.sin(angles)
+    middle = np.abs(x - w / 2) < .32 * h
+    small_hud = height < 750
+    valid = ((x > (.13 if small_hud else .065) * w) & (x < .93 * w) &
+             (y > h * np.where(middle, .17, .11)) & (y < h * np.where(middle, .805, .905)))
+    # Limit bright areas and near-black shadows to preserve terrain boundaries
+    # between day, sunset and night.
+    relief = light - ndimage.gaussian_filter(light, 9)
+    gy, gx = np.gradient(light)
+    magnitude = np.sqrt(gx * gx + gy * gy + 3.)
+    coordinate = (y[valid], x[valid])
+    def sample(channel):
+        return ndimage.map_coordinates(channel, coordinate, order=1)
+
+    signature = np.full((*valid.shape, 6), -128, dtype=np.int8)
+    for i, (channel, floor) in enumerate(zip((light, red - green, blue - green, relief),
+                                             (12, 10, 10, 4))):
+        values = sample(channel)
+        values -= np.median(values)
+        values /= max(floor, values.std())
+        signature[valid, i] = np.rint(38 * np.clip(values, -2., 2.))
+    # Project edges onto the local radial and tangential axes. A camera turn
+    # then shifts every channel by the same amount along the angle dimension.
+    nx = np.broadcast_to(np.cos(angles), valid.shape)[valid]
+    ny = np.broadcast_to(np.sin(angles), valid.shape)[valid]
+    dx, dy = sample(gx / magnitude), sample(gy / magnitude)
+    signature[valid, 4] = np.rint(58 * (dx * nx + dy * ny))
+    signature[valid, 5] = np.rint(58 * (dy * nx - dx * ny))
+    return signature
+
+
+def heading(ref, rgb):
+    """Clockwise correction to the reference heading, with match quality."""
+    def spectra(descriptor):
+        mask = descriptor[:, :, 0] != -128
+        values = np.where(mask[:, :, None], descriptor, 0).astype(np.float32)
+        # Give structural detail more weight across lighting changes. Limit
+        # the influence of individual high-contrast objects such as players.
+        values *= np.array([1, .4, .4, 1.5, 1.5, 1.5], dtype=np.float32)
+        values /= np.sqrt(np.sum(values * values, axis=2, keepdims=True) + 45 ** 2)
+        power = (values * values).sum(axis=2)
+        return tuple(np.fft.rfft(v, axis=1) for v in (values, mask, power))
+
+    current = compass_signature(rgb)
+    a, mask_a, power_a = spectra(ref)
+    b, mask_b, power_b = spectra(current)
+    length = ref.shape[1]
+    scores = []
+    for offset in range(-2, 3):
+        i = slice(max(0, offset), len(ref) + min(0, offset))
+        j = slice(max(0, -offset), len(ref) - max(0, offset))
+        dot = np.fft.irfft((a[i] * b[j].conj()).sum(axis=(0, 2)), n=length)
+        left = np.fft.irfft((power_a[i] * mask_b[j].conj()).sum(axis=0), n=length)
+        right = np.fft.irfft((mask_a[i] * power_b[j].conj()).sum(axis=0), n=length)
+        scores.append(dot / np.sqrt(np.maximum(left * right, 1.)))
+    curve = np.max(scores, axis=0)
+    peak = int(curve.argmax())
+    before, best, after = curve[peak - 1], curve[peak], curve[(peak + 1) % length]
+    fraction = .5 * (after - before) / max(1e-6, 2 * best - before - after)
+    correction = ((peak + fraction) * 360 / length + 180) % 360 - 180
+    distance = np.abs((np.arange(length) - peak + length // 2) % length - length // 2)
+    background = curve[distance > length / 15]
+    margin = best - background.max()
+    quality = np.clip(best * 1.25, 0, 1) * np.clip(margin / .32, 0, 1)
+    return float(correction), float(quality)
+
+
+# Bank
+import numpy as np
+from PIL import Image
+from scipy import ndimage
+
+
+def bank_signature(rgb):
+    """Compact terrain map in screen-height units, masking the HUD and avatar."""
+    height, width = rgb.shape[:2]
+    pixels = round(40 * width / height)
+    mini = Image.fromarray(rgb).resize((pixels, 40), Image.Resampling.BOX)
+    y, x = np.ogrid[:40, :72]
+    col = x + (pixels - 72) // 2
+    middle = np.abs(x - 35.5) < 13
+    mask = ((col > .08 * pixels) & (col < .95 * pixels) &
+            (y > np.where(middle, 5, 2)) & (y < np.where(middle, 32, 37)) &
+            ((x - 35.5) ** 2 + (y - 19.5) ** 2 > 15))
+    if height < 750:
+        mask &= (col > .135 * pixels) & (y > np.where(middle, 6, 3))
+    image = np.asarray(mini, dtype=np.float32)[:, np.clip(col[0], 0, pixels - 1)]
+    r, g, b = ndimage.gaussian_filter(image, (.65, .65, 0)).transpose(2, 0, 1)
+    light = .3 * r + .55 * g + .15 * b
+    relief = light - ndimage.gaussian_filter(light, 3)
+    channels = (light, r - g, b - g, relief)
+    descriptor = np.full((40, 72, len(channels)), -128, dtype=np.int8)
+    for i, (channel, floor) in enumerate(zip(channels, (12, 8, 8, 5))):
+        value = channel[mask]
+        value -= np.median(value)
+        descriptor[mask, i] = np.rint(40 * np.clip(value / max(floor, value.std()), -2.5, 2.5))
+    return descriptor
+
+
+def _bank_align(reference, current):
+    shape = (48, 80)
+    h, w = current.shape[:2]
+    y, x = np.ogrid[:h, :w]
+    cy, cx = (h - 1) / 2, (w - 1) / 2
+    dy, dx = np.ogrid[-6:7, -6:7]
+
+    def spectrum(signature):
+        valid = signature[:, :, 0] != -128
+        data = np.where(valid[:, :, None], signature, 0).astype(np.float32)
+        return np.fft.rfft2(np.dstack((data, (data * data).sum(axis=2), valid)), s=shape, axes=(0, 1))
+
+    ref = spectrum(reference)
+
+    def score(angle):
+        radians = np.deg2rad(angle)
+        c, s = np.cos(radians), np.sin(radians)
+        yi = np.rint(cy + c * (y - cy) - s * (x - cx)).astype(int)
+        xi = np.rint(cx + s * (y - cy) + c * (x - cx)).astype(int)
+        valid = (yi >= 0) & (yi < h) & (xi >= 0) & (xi < w)
+        rotated = np.full_like(current, -128)
+        rotated[valid] = current[yi[valid], xi[valid]]
+        cur = spectrum(rotated).conj()
+        pairs = np.dstack(((ref[:, :, :4] * cur[:, :, :4]).sum(axis=2),
+                           ref[:, :, 4] * cur[:, :, 5], ref[:, :, 5] * cur[:, :, 4]))
+        cross, a, b = np.fft.irfft2(pairs, s=shape, axes=(0, 1))[dy, dx].transpose(2, 0, 1)
+        scores = cross / np.sqrt(np.maximum(a * b, 1.))
+        # A short step should not look like a different shore, but a nearly
+        # identical view centered on the cat is stronger than a distant match.
+        return float((scores - .003 * (dx * dx + dy * dy)).max())
+
+    search = [(score(a), a) for a in range(-180, 180, 12)]
+    _, center = max(search)
+    peak, angle = max(search + [(score(center + i), center + i) for i in (-6, -3, 3, 6)])
+    return (angle + 180) % 360 - 180, float(np.clip(peak, 0, 1))
+
+
+def match_bank(reference_descriptor, rgb):
+    """Return the clockwise correction in degrees and terrain match score."""
+    return _bank_align(reference_descriptor, bank_signature(rgb))
+
+
+# Endpoint
+import numpy as np
+from PIL import Image
+from scipy import ndimage
+
+
+def endpoint_signature(rgb):
+    """Small terrain descriptor in screen-height units, excluding player and HUD."""
+    h, w = rgb.shape[:2]
+    width = round(40 * w / h)
+    small = Image.fromarray(rgb).resize((width, 40), Image.Resampling.BOX)
+    y, x = np.ogrid[:40, :80]
+    offset = (width - 80) // 2
+    centered = np.asarray(small, dtype=np.float32)[:, np.clip(x[0] + offset, 0, width - 1)]
+    middle = np.abs(x - 39.5) < 13
+    mask = ((x + offset > width * .06) & (x + offset < width * .94) &
+            (y > np.where(middle, 5, 2)) & (y < np.where(middle, 32, 37)) &
+            ((x - 39.5) ** 2 + (y - 19.5) ** 2 > 22))
+    r, g, b = ndimage.gaussian_filter(centered, (.65, .65, 0)).transpose(2, 0, 1)
+    light = .3 * r + .55 * g + .15 * b
+    contrast = light - ndimage.gaussian_filter(light, 2.6)
+    signature = np.full((40, 80, 4), -128, dtype=np.int8)
+    for i, (feature, floor) in enumerate(zip((light, r - g, b - g, contrast), (9, 10, 10, 4))):
+        values = feature[mask]
+        values -= np.median(values)
+        values /= max(floor, values.std())
+        signature[mask, i] = np.rint(40 * np.clip(values, -2.5, 2.5))
+    return signature
+
+
+def endpoint_score(reference_array, current_frame_rgb):
+    """Best masked normalized correlation near a shoreline after a short walk."""
+    return endpoint_offset(reference_array, current_frame_rgb)[0]
+
+
+def endpoint_offset(reference_array, current_frame_rgb):
+    """Match a path landmark and estimate excess motion in height/40 units."""
+    current = endpoint_signature(current_frame_rgb)
+    shape = (50, 90)
+
+    def spectra(values):
+        valid = values[:, :, 0] > -127
+        features = np.where(valid[:, :, None], values, 0).astype(np.float32)
+        power = (features * features).sum(axis=2)
+        channels = np.dstack((features, power, valid))
+        return np.fft.rfft2(channels, s=shape, axes=(0, 1))
+
+    ref = spectra(reference_array)
+    dy, dx = np.ogrid[-9:10, -9:10]
+    best = (0., 0, 0)
+    for angle in (0, -6, 6):
+        rotated = current if not angle else ndimage.rotate(
+            current, angle, axes=(0, 1), reshape=False, order=0, cval=-128)
+        cur = spectra(rotated).conj()
+        common = np.dstack(((ref[:, :, :4] * cur[:, :, :4]).sum(axis=2),
+                            ref[:, :, 4] * cur[:, :, 5], ref[:, :, 5] * cur[:, :, 4]))
+        cross, a, b = np.fft.irfft2(common, s=shape, axes=(0, 1))[dy, dx].transpose(2, 0, 1)
+        scores = cross / np.sqrt(np.maximum(a * b, 1.))
+        y,x = np.unravel_index(scores.argmax(), scores.shape)
+        if scores[y,x] > best[0]:
+            best = (min(1., float(scores[y,x])), int(x)-9, int(y)-9)
+    return best
+
+
+# Line Check
+import numpy as np
+from scipy import ndimage
+
+
+def offset_line(rgb, marker):
+    """Look for a long, narrow fishing line displaced sideways by the cast camera."""
+    h, w = rgb.shape[:2]
+    x, y = round(marker[0]*w), round(marker[1]*h)
+    if not (.27 < marker[0] < .79 and .06 < marker[1] < .43):
+        return False
+    # Trace the line for one fifth of the screen. A wide highlight or the
+    # edge of the pond has at most one dark side and doesn't count.
+    dy = np.linspace(.028*h, .227*h, 56).round().astype(int)
+    dx = max(2, round(.0035*h))
+    left, right = max(x-round(.27*h), 0), min(x+round(.27*h), w)
+    red = rgb[y+dy, left:right, 0].astype(np.int16)
+    core = red[:, dx:-dx]
+    edges = np.maximum(red[:, :-2*dx], red[:, 2*dx:])
+    thin = ndimage.maximum_filter1d((core > 119) & (core - edges > 15), 3, axis=1)
+    if np.count_nonzero(thin.any(axis=1)) < 43:
+        return False
+    # Retain only rays that intersect the local rod region near the avatar.
+    slopes = np.arange(-1., 1.001, .012)
+    slopes = slopes[np.abs(x + (.64*h-y)*slopes - .50*w) < .068*w + .035*h]
+    if not slopes.size:
+        return False
+    offset = np.arange(-round(.035*h), round(.035*h)+1, 2)
+    cols = (x-left-dx) + np.rint(slopes[:,None]*dy).astype(int)[:,None,:] + offset[None,:,None]
+    hits = thin[np.arange(len(dy)),cols.clip(0,thin.shape[1]-1)]
+    local = np.abs(x+offset[None,:]+(.64*h-y)*slopes[:,None] - .50*w) < .068*w
+    local &= (x+offset[None,:]-.50*w)*slopes[:,None] < 0
+    return bool(np.any(local & (hits.sum(axis=2) >= 44) & (hits[:,:,:16].sum(axis=2) >= 10)
+                       & (hits[:,:,-16:].sum(axis=2) >= 10)))
+
+
+# Merchant
+class Merchant:
+    """Sell one verified tray at a time, or stage and undo a preview."""
+
+    def __init__(self, trip):
+        self.trip = trip
+        self.run = trip.run
+        self.staged = False
+
+    def _panel(self, predicate, timeout=3):
+        def inspect(rgb):
+            panel = stall_ui(rgb)
+            if panel and panel['selected'] and predicate(panel):
+                return panel
+            return None
+        return self.trip.wait(inspect, timeout)
+
+    def _click(self, panel, control):
+        point = panel.get(control)
+        if not point or not self.trip.active():
+            return False
+        # Aim inside the button, clear of the words read again after hover.
+        scale = panel['scale']
+        offsets = {'tab': 68, 'add': 47, 'take_back': 74, 'sell': 260, 'x': 20}
+        target = point[0] + round(offsets[control] * scale), point[1]
+
+        def still_valid(rgb):
+            current = stall_ui(rgb)
+            if not current or not current.get(control):
+                return False
+            if max(abs(a - b) for a, b in zip(current[control], point)) > 3:
+                return False
+            if control == 'sell':
+                return current['selected'] and current['batch'] and current['ready']
+            if control == 'add':
+                return current['selected'] and current['stock'] and not current['batch']
+            if control == 'take_back':
+                return current['selected'] and current['batch']
+            return control == 'x' or not current['selected']
+
+        return self.trip.click_point(target, still_valid)
+
+    @staticmethod
+    def _clear(panel):
+        return not panel['batch'] and not panel['ready'] and not panel['take_back']
+
+    def _restore(self):
+        for _ in range(3):
+            if not self.trip.active():
+                break
+            self.run.center_pointer()
+            panel = self._panel(lambda ui: ui['take_back'] or self._clear(ui), 1.2)
+            if not panel:
+                continue
+            if self._clear(panel):
+                return True
+            if self._click(panel, 'take_back') and self._panel(self._clear, 2):
+                return True
+        return False
+
+    def _close(self):
+        if not self.trip.active():
+            return False
+        self.run.center_pointer()
+        panel = self.trip.wait(stall_ui, 1)
+        if panel and not self._click(panel, 'x'):
+            return False
+        return bool(self.trip.wait(has_shop_prompt, 2))
+
+    def _batches(self, dry_run):
+        panel = self.trip.wait(stall_ui, 3)
+        if not panel:
+            return False
+        if not panel['selected'] and not self._click(panel, 'tab'):
+            return False
+        panel = self._panel(self._clear)
+        batches = 0
+        while panel and self.trip.active():
+            if not panel['stock']:
+                # A redraw between batches can briefly hide all item cards.
+                self.run.stop.wait(.4)
+                panel = self._panel(self._clear, 1)
+                if not panel:
+                    return False
+                if not panel['stock']:
+                    self.run.report('Fish stall · No fish left to sell')
+                    return True
+            if not self._click(panel, 'add'):
+                return False
+            self.staged = True
+            panel = self._panel(lambda ui: ui['batch'] and ui['ready'], 3)
+            if not panel:
+                return False
+            if dry_run:
+                self.run.report('Fish stall · Returning preview fish')
+                return True
+            if not self._click(panel, 'sell'):
+                return False
+            # A delayed response must never trigger a second Sell click.
+            panel = self._panel(self._clear, 5)
+            if not panel:
+                return False
+            self.staged = False
+            batches += 1
+            self.run.report(f'Fish stall · Sold {batches} batches')
+        return False
+
+    def trade(self, dry_run=True):
+        """Only an explicit False enables selling. Verify return to gameplay."""
+        if not self.trip.active() or not has_shop_prompt(self.run.capture()):
+            return False
+        self.run.report('Fish stall · Opening shop')
+        self.trip.step('e', .08, False)
+        completed = False
+        try:
+            completed = self._batches(dry_run is not False)
+        except (OSError, RuntimeError):
+            self.run.report('Fish stall · Lost the shop view')
+        finally:
+            try:
+                restored = not self.staged or self._restore()
+            except (OSError, RuntimeError):
+                restored = False
+            try:
+                closed = self._close()
+            except (OSError, RuntimeError):
+                closed = False
+            if restored:
+                self.staged = False
+        return completed and restored and closed
+
+
+# Travel
+"""Vision-based trips to a nearby fish stall. Never changes the game client."""
+import time
+import numpy as np
+from PIL import Image
+from scipy import ndimage
+
+
+class Trip:
+    # The game uses camera-relative WASD and left/right arrow camera turns.
+    KEYS = {'w': (0x57, 0x11), 'a': (0x41, 0x1e), 's': (0x53, 0x1f),
+            'd': (0x44, 0x20), 'e': (0x45, 0x12), 't': (0x54, 0x14),
+            'left': (0x25, 0x4b), 'right': (0x27, 0x4d)}
+    REVERSE = {'w':'s', 's':'w', 'a':'d', 'd':'a', 'left':'right', 'right':'left'}
+
+    def __init__(self, run):
+        self.run = run
+        self.actions = []
+        self.box = bounds(run.hwnd)
+
+    def active(self):
+        return self.run.active() and self.box == bounds(self.run.hwnd)
+
+    def click_point(self, point, verify):
+        if not point or not self.active():
+            return False
+        x,y = self.box[0]+point[0], self.box[1]+point[1]
+        if not (self.box[0] <= x < self.box[2] and self.box[1] <= y < self.box[3]):
+            return False
+        self.run.move(x,y)
+        if self.active():
+            mouse(1,1,0,0,0)
+            self.run.stop.wait(.08)
+        if not self.active() or not verify(self.run.capture()) or not self.active():
+            return False
+        pos = wt.POINT()
+        if not get_cursor(ct.byref(pos)) or max(abs(pos.x-x),abs(pos.y-y)) > 5:
+            return False
+        self.run.click(.074)
+        self.run.stop.wait(.34)
+        return True
+
+    def wait(self, detector, timeout=3):
+        end = time.monotonic()+timeout
+        while self.active() and time.monotonic()<end:
+            result = detector(self.run.capture())
+            if result:
+                return result
+            self.run.stop.wait(.085)
+        return None
+
+    def open_map(self):
+        if not self.active():
+            return None
+        # The middle of the two-column layout is on the Marsh icon. The
+        # cursor highlight there can obscure the current location.
+        l, t, right, bottom = self.box
+        self.run.move((l + right)//2, t + round((bottom-t)*.125))
+        if not self.active():
+            return None
+        mouse(1, 1, 0, 0, 0)
+        self.run.stop.wait(.15)
+        if not self.active():
+            return None
+        frame = self.run.capture()
+        menu = travel_ui(frame)
+        if not menu and rod_slot(frame) is not None:
+            self.step('t',.08,False)
+            menu = self.wait(travel_ui,1.5)
+        return menu
+
+    def go(self, place, menu=None):
+        menu = menu or self.open_map()
+        if not menu or place not in menu['places']:
+            return False
+        def verified(rgb):
+            ui = travel_ui(rgb)
+            p = ui and ui['places'].get(place)
+            return p and max(abs(x-y) for x,y in zip(p, menu['places'][place])) <= 3
+        self.run.report('Travel · '+place)
+        if not self.click_point(menu['places'][place],verified):
+            return False
+        self.run.stop.wait(1.9)
+        if not self.wait(lambda rgb: rod_slot(rgb) is not None,5):
+            return False
+        self.run.center_pointer()
+        return True
+
+    def step(self, key, seconds, record=True):
+        if not self.active():
+            return
+        if key in ('pan','tilt'):
+            self.run.center_pointer()
+            if not self.active():
+                return
+            mouse(1,1,0,0,0)
+            self.run.stop.wait(.1)
+            if not self.active():return
+            mouse(8,0,0,0,0)
+            moved=0
+            try:
+                self.run.stop.wait(.16)
+                for i in range(abs(int(seconds))):
+                    if not self.active():
+                        break
+                    dx=16 if seconds > 0 else -16
+                    mouse(1,dx if key=='pan' else 0,dx if key=='tilt' else 0,0,0)
+                    moved += 1 if seconds > 0 else -1
+                    self.run.stop.wait(.021)
+            finally:
+                mouse(16,0,0,0,0)
+            if record:
+                self.actions.append((key,-moved))
+        elif key == 'zoom':
+            self.run.center_pointer()
+            for _ in range(abs(int(seconds))):
+                if not self.active():
+                    return
+                mouse(0x800, 0, 0, 120 if seconds>0 else -120, 0)
+                if record:
+                    self.actions.append((key, -1 if seconds>0 else 1))
+                self.run.stop.wait(.05)
+        elif len(key) == 2 and all(ch in 'wasd' for ch in key):
+            vk, code = self.KEYS[key[0]]
+            keyboard(vk,code,0,0)
+            try:
+                self.run.key(*self.KEYS[key[1]], seconds)
+            finally:
+                keyboard(vk,code,2,0)
+            if record:
+                self.actions.append((''.join(self.REVERSE[ch] for ch in key),seconds))
+        else:
+            self.run.key(*self.KEYS[key], seconds)
+            if key in self.REVERSE and record:
+                self.actions.append((self.REVERSE[key], seconds))
+        self.run.stop.wait(.33 if key in ('zoom', 'tilt','pan', 'left', 'right') else .18)
+
+    def back_to_game(self):
+        if not self.active():
+            return False
+        self.run.center_pointer()
+        frame = self.run.capture()
+        if travel_ui(frame):
+            self.step('t', .085, False)
+        return bool(self.wait(lambda rgb: rod_slot(rgb) is not None, 2.2))
+
+    def jump(self, place, menu=None):
+        """One trip. If Go is disabled here, a single detour resets the spawn."""
+        menu = menu or self.open_map()
+        if not menu:
+            return False
+        if menu['current'] == place:
+            via = next((p for p in ('Town','The marsh','Creek woods','The beach','Crystal cave','Ice lake')
+                        if p != place and p in menu['places']), None)
+            if not via or not self.go(via, menu):
+                return False
+            self.run.report('Waiting for Travel cooldown')
+            self.run.stop.wait(4)
+            menu = self.open_map()
+        if menu and menu['current'] != place and place not in menu['places']:
+            # Read a temporarily disabled Go button again without leaving
+            # the map or selecting another destination.
+            menu = self.wait(lambda rgb: (ui if (ui := travel_ui(rgb)) and
+                                          place in ui['places'] else None), 2.5)
+        if not menu or place not in menu['places'] or not self.go(place,menu):
+            return False
+        self.run.stop.wait(.72)
+        return self.active()
+
+    def locate(self, place, label=None):
+        """Identify a spawn or the chosen bank, correcting camera yaw in place."""
+        data = shore_data()
+        self.run.report('Checking landmarks · ' + place)
+        self.verified_landmark = False
+        if label and self.active():
+            # Check the actual casting view before changing pitch or zoom.
+            frame = self.run.capture()
+            score, dx, dy = endpoint_offset(data['ready_'+label],frame)
+            if score >= .79 and max(abs(dx),abs(dy)) <= 3 and rod_slot(frame) is not None:
+                return 'ready'
+        self.step('zoom', -14, False)
+        self.step('tilt', 22, False)
+        # A portal or tree may push the camera against the avatar until
+        # the view is overhead. Restore its distance after changing pitch.
+        self.step('zoom', -12, False)
+        rate, previous, scans = 1.615, None, 0
+        for _ in range(10):
+            if not self.active():
+                return None
+            frame = self.run.capture()
+            if rod_slot(frame) is None:
+                return None
+            angle, score = heading(data['heading_'+place], frame)
+            if score < .75:
+                other, quality = heading(data['second_'+place], frame)
+                if quality > score:
+                    angle, score = other, quality
+            kind = 'spawn'
+            if label and score < .60:
+                if label == 'beachbay':
+                    # At the bay, use the camera facing the open water as
+                    # the reference. Several beach edges look alike sideways.
+                    turn, confidence = heading(data['bay_heading'],frame)
+                    if confidence < .60:
+                        turn, confidence = match_bank(data['bay_facing'],frame)
+                        if confidence < .72:
+                            confidence = 0.
+                else:
+                    turn, confidence = match_bank(data['bank_'+label], frame)
+                if confidence >= .60:
+                    kind, angle, score = 'bank', turn, confidence
+                elif self.run.route_phase and self.run.route_phase[0] == label:
+                    # A focus interruption between legs can leave the cat at
+                    # a waypoint. Only resume if that landmark is still here.
+                    index = self.run.route_phase[1]
+                    marks = CHECKPOINTS.get(label, ())
+                    if 0 < index <= len(marks) and marks[index-1]:
+                        landmark = marks[index-1]
+                        rating, dx, dy = endpoint_offset(data[landmark],frame)
+                        if rating >= .73 and max(abs(dx),abs(dy)) <= 4:
+                            self.adjust_walk(landmark,frame)
+                            return 'checkpoint'
+            if score >= .60:
+                self.verified_landmark = True
+            if score < .55 or (score < .60 and abs(angle) < 3):
+                if scans >= 3:
+                    return None
+                if scans == 2:
+                    self.step('pan', 25, False)
+                else:
+                    self.step('tilt', 22, False)
+                self.step('zoom', -10, False)
+                scans += 1
+                previous = None
+                continue
+            if abs(angle) <= (6 if kind == 'bank' else 1.65) and score >= .60:
+                self.pan_rate = rate
+                return kind
+            if previous:
+                old, count = previous
+                delta = ((angle-old+180)%360-180) / count
+                if .25 < delta < 6:
+                    rate = delta
+            count = max(-32,min(32,round(-angle/rate)))
+            if not count:
+                return kind if score >= .60 and abs(angle) <= 2.5 else None
+            previous = (angle, count)
+            self.step('pan', count, False)
+        return None
+
+    def spawn(self, place):
+        """The seller's route starts at a fresh spawn."""
+        return self.jump(place) and self.locate(place) == 'spawn'
+
+    def adjust_walk(self, landmark, frame):
+        """Trim drift between legs, using a measured displacement only."""
+        score, dx, dy = endpoint_offset(shore_data()[landmark], frame)
+        if score < .67 or max(abs(dx),abs(dy)) > 7:
+            return
+        for offset, minus, plus in ((dx,'a','d'),(dy,'w','s')):
+            if abs(offset) >= 3:
+                self.step(minus if offset > 0 else plus, min(.35,abs(offset)/12), False)
+
+    def follow_path(self, place, bay, steps, label, start=0):
+        self.run.report('Walking to ' + ('the bay' if bay else POOLS[place]))
+        checkpoints = CHECKPOINTS.get(label, ())
+        for index,(key,length) in enumerate(steps[start:], start):
+            if not self.active() or rod_slot(self.run.capture()) is None:
+                return False
+            self.step(key, length, False)
+            if not self.active():
+                return False
+            self.run.route_phase = (label,index+1)
+            if index < len(checkpoints) and checkpoints[index]:
+                self.adjust_walk(checkpoints[index], self.run.capture())
+        self.run.stop.wait(.48)
+        if not self.active():
+            return False
+        frame = self.run.capture()
+        if rod_slot(frame) is None:
+            return False
+        data = shore_data()
+        score, dx, dy = endpoint_offset(data[label], frame)
+        turn, quality = match_bank(data['bank_'+label], frame)
+        if score >= .70 and max(abs(dx),abs(dy)) <= 5:
+            return True
+        if quality >= .60 and abs(turn) <= 9:
+            return True
+        if score >= .67 and max(abs(dx),abs(dy)) <= 7:
+            self.adjust_walk(label,frame)
+            if self.active() and endpoint_score(data[label], self.run.capture()) >= .70:
+                return True
+        self.run.report('Checking the shoreline · Position uncertain')
+        return False
+
+    def navigate(self, place, bay):
+        bay = bool(bay and place == 'The beach')
+        steps, label, aim = ROUTES[(place, bay)]
+        run = self.run
+        here = None
+        if not run.travel_started:
+            menu = self.open_map()
+            if not menu:
+                self.back_to_game()
+                return None
+            if menu['current'] == place:
+                if not self.back_to_game():
+                    return None
+                here = self.locate(place,label)
+                if not here and getattr(self,'verified_landmark',False):
+                    run.travel_started = True
+                    return None
+                menu = None
+            # Set before clicking Travel. A focus change, a failed camera
+            # check or a missed cast must not restart the detour.
+            run.travel_started = True
+            if not here and not self.jump(place, menu):
+                self.back_to_game()
+                return None
+        elif not self.back_to_game():
+            return None
+        if not here:
+            here = self.locate(place,label)
+        if not here:
+            return None
+        if here not in ('bank','ready'):
+            start = run.route_phase[1] if here == 'checkpoint' else 0
+            if not self.follow_path(place,bay,steps,label,start):
+                return None
+        if not self.active():
+            return None
+        run.route_phase = (label,len(steps))
+        run.report('Found ' + ('the bay' if bay else POOLS[place]))
+        frame = run.capture()
+        if here != 'ready' and label == 'creeklocal':
+            self.step('pan', -32, False)
+            self.step('pan', -30, False)
+        if label == 'beachbay' and here not in ('bank','ready'):
+            # At this shore the bay is behind the spawn heading. Facing it
+            # keeps the bite marker below the quest bar on full-screen casts.
+            remaining = round(134 / getattr(self,'pan_rate',1.615))
+            while remaining > 0 and self.active():
+                self.step('pan',min(32,remaining),False)
+                remaining -= 32
+        if here != 'ready' and label in ('creeklocal','beachlocal','marshlocal2','beachbay'):
+            self.step('tilt', -17, False)
+        if not self.active():
+            return None
+        run.center_pointer()
+        h, w = frame.shape[:2]
+        x, y = aim
+        # Preserve the cast direction when the viewport aspect ratio changes.
+        dx = (x-.5)*1920/1009*h/w
+        scale = min(1, .365/max(.001, abs(dx)))
+        return (.5+dx*scale, .5+(y-.5)*scale)
+
+
+    def find_stall(self):
+        if not self.active():
+            return False
+        if has_shop_prompt(self.run.capture()):
+            return True
+        if not self.spawn('Ice lake'):
+            return False
+        # At the verified overhead Ice Lake heading the counter is below spawn.
+        for duration in (.47, .16, .14):
+            self.step('s', duration, False)
+            if self.wait(has_shop_prompt, .65):
+                return True
+            if not self.active() or rod_slot(self.run.capture()) is None:
+                return False
+        return False
+
+
+from pathlib import Path
+from functools import lru_cache
+
+@lru_cache(maxsize=1)
+def shore_data():
+    # Only low-resolution terrain descriptors, no captured screenshots.
+    with np.load(Path(__file__).with_name('shorelines.npz'),allow_pickle=False) as records:
+        return {k:records[k] for k in records}
+
+ROUTES = {
+    ('Town', False): ([('d', 2.15)], 'pondtown', (.655, .44)),
+    ('Creek woods', False): ([('s', .45),('a',2.98),('wa',3.75),('a',1.13)], 'creeklocal', (.49,.31)),
+    ('The marsh', False): ([('w', .35),('a',3.52)], 'marshlocal2', (.484,.265)),
+    ('The beach', False): ([('w',.55),('a',.77)], 'beachlocal', (.468,.276)),
+    ('The beach', True): ([('w',.52),('d',4.61),('s',1.08)], 'beachbay', (.506,.288)),
+    ('Crystal cave', False): ([('d',.77),('w',4.73),('d',1.01)], 'ctest1', (.65,.38)),
+    ('Ice lake', False): ([('d',2.05),('s',2.1)], 'ice3', (.7,.69)),
+}
+
+CHECKPOINTS = {
+    'creeklocal': ('fix21','fix22','fix23'),
+    'beachlocal': ('fix41',),
+    'beachbay': ('fix41','fix42'),
+    'ctest1': ('fix51','fix52'),
+    'ice3': ('fix61',),
+}
+
+
+# Cat Art
+"""Small, transparent fishing-cat illustration for the macro sidebar."""
+
+
+def cat_art(scale=3):
+    from PIL import Image, ImageDraw
+
+    s = max(4, round(scale * 2))
+    image = Image.new('RGBA', (188 * s, 144 * s))
+    pen = ImageDraw.Draw(image)
+    ink, fur, wine, red = '#170E18', '#36121F', '#62192D', '#BB2845'
+    coral, light, pale, muted = '#FF425E', '#FF8190', '#FFE1D9', '#772135'
+
+    def xy(x, y):
+        return round(x*s), round(y*s)
+
+    def path(start, *segments, fill=None, edge=coral, width=1.5):
+        # Straight segments use two coordinates, cubic curves use six.
+        x, y = start
+        points = [xy(x, y)]
+        for seg in segments:
+            if len(seg) == 2:
+                x, y = seg
+                points.append(xy(x, y))
+                continue
+            a, b, c, d, e, f = seg
+            for t in range(1, 25):
+                u, v = t/24, 1-t/24
+                points.append(xy(v**3*x + 3*v*v*u*a + 3*v*u*u*c + u**3*e,
+                                 v**3*y + 3*v*v*u*b + 3*v*u*u*d + u**3*f))
+            x, y = e, f
+        if fill:
+            pen.polygon(points, fill)
+            points.append(points[0])
+        if edge:
+            pen.line(points, edge, round(width*s), joint='curve')
+
+    def oval(x, y, rx, ry, fill, edge=None, width=1.35):
+        pen.ellipse([xy(x-rx, y-ry), xy(x+rx, y+ry)], fill, edge, round(width*s))
+
+    def shine(x, y, size, color):
+        points = [(x+u*size, y+v*size) for u, v in
+                  ((0,-1),(.2,-.2),(.75,0),(.2,.2),(0,1),(-.2,.2),(-.75,0),(-.2,-.2))]
+        path(*points, fill=color, edge=None)
+
+    # Flecks of light and wavelets at the waterline.
+    for x, y, radius, color in [(21,47,5,red), (100,20,4,light), (127,55,4,muted),
+                                 (176,34,5,red), (106,82,3,light), (72,133,2,muted)]:
+        shine(x, y, radius, color)
+    for x, y in [(18,37), (27,53), (109,13), (132,61), (172,44), (111,75)]:
+        oval(x, y, 1, 1, muted)
+    for x, y, end in [(5,117,47), (11,130,62), (64,124,110), (93,135,146),
+                      (159,122,181), (163,105,176), (100,100,112)]:
+        path((x,y), (end,y), edge=muted, width=1.15)
+    for x in [27, 89]:
+        path((x,111), (x+11,111), (x+10,126), (x+1,126), fill=ink, edge=muted)
+        path((x+4,118), (x+4,123), edge=wine, width=1)
+    path((12,109), (104,109), (104,116), (12,116), fill=fur, edge=muted)
+    path((12,109), (24,101), (95,101), (104,109), fill=wine, edge=red)
+    path((17,109), (98,109), edge=coral, width=1.15)
+    for x in [32, 54, 77]:
+        path((x,109), (x,116), edge=muted, width=1.2)
+
+    # Tail curled around the back of the seated cat.
+    path((50,95), (29,100,20,94,22,84), (25,75,13,73,11,82),
+         (7,101,24,112,50,104), fill=fur, width=1.8)
+    path((11,88), (13,90,18,90,21,88), edge=red, width=3)
+    path((16,98), (22,99), (25,95), edge=wine, width=3)
+
+    # Body, bib, bandanna and hind paws.
+    path((45,75), (34,89,32,105,48,106), (84,106),
+         (93,103,86,84,78,74), fill=fur, width=1.9)
+    path((58,105), (56,83,75,74,78,91), (83,105), fill=wine, edge=None)
+    path((37,98), (39,89,56,89,55,100), edge=red)
+    path((45,102), (44,98,55,96,59,100), (63,106,57,107,52,107),
+         (47,107,43,106,45,102), fill=fur)
+    path((53,107), (53,104), edge=red, width=1)
+    path((72,105), (71,98,79,96,84,100), (91,109,74,108,72,105), fill=fur)
+    path((80,107), (80,104), edge=red, width=1)
+    path((45,77), (34,75), (29,89), (37,85), (40,90), (49,81), fill=red)
+    path((45,77), (67,91), (80,78), fill=red, edge=coral)
+
+    # Large soft cheeks and the pair of ears sticking out of the hat.
+    path((34,48), (30,34,31,15,35,16), (39,15,49,24,55,30),
+         (76,29), (81,23,91,13,94,16), (98,21,97,37,94,49),
+         (104,70,95,82,69,82), (39,84,20,75,34,48), fill=fur, width=2)
+    path((36,23), (44,33), (36,40), fill=red, edge=None)
+    path((92,22), (92,37), (83,31), fill=red, edge=None)
+    path((33,53), (43,55), (31,59), fill=wine, edge=None)
+    path((32,61), (41,64), (32,65), fill=wine, edge=None)
+    path((47,76), (52,72,57,75,61,70), (67,62,78,61,82,70),
+         (84,73,94,72,91,75), (84,83,58,83,47,76), fill=wine, edge=None)
+    for x in (57, 83):
+        oval(x, 58, 3.1, 4.8, pale)
+        oval(x-.65, 60.2, 1.3, 1.6, light)
+    for x in (47, 87):
+        oval(x, 66, 5.5, 2.5, red)
+        for i in (-2, 1):
+            path((x+i,67), (x+i+1.2,65), edge=light, width=1)
+    path((68,64), (70,63,73,63,74,64), (71,67), fill=light, edge=light, width=.95)
+    path((64,68), (65,72,70,71,71,67), (72,71,77,71,78,68), edge=pale, width=1.45)
+    for p,q in [((41,68),(24,65)), ((41,71),(25,74)), ((92,68),(101,66)), ((92,71),(100,73))]:
+        path(p, q, edge=light, width=1.25)
+
+    # Bucket hat, stitched brim and little fish pin.
+    path((38,40), (44,21), (47,12,74,10,81,17), (92,38),
+         (75,34,50,36,38,40), fill=wine, width=1.9)
+    path((45,22), (47,18,69,13,77,17), edge=light, width=1.1)
+    path((41,31), (54,26,74,24,87,29), (90,35), (40,39), fill=red, edge=None)
+    path((28,44), (32,33,85,26,99,38), (103,45,68,42,45,48),
+         (36,50,24,51,28,44), fill=wine, width=1.9)
+    path((33,44), (44,38,74,34,92,38), edge=red, width=1.1)
+    path((46,27), (51,29), (54,23,62,24,64,27), (61,32,55,34,51,31),
+         (47,35), fill=light, edge=None)
+    oval(60, 27.5, 1, 1, ink)
+
+    # Curved, tapered pole with line, reel, and a striped float.
+    path((78,99), (105,65,131,10,152,22), (159,25,164,33,165,43),
+         (163,33,159,26,152,23), (132,12,106,67,80,100),
+         fill=coral, edge=coral, width=1.1)
+    path((74,104), (92,81), edge=ink, width=6)
+    path((74,104), (92,81), edge=red, width=4)
+    path((90,82), (93,85), edge=light, width=2)
+    oval(92,92,6,6,ink,coral)
+    oval(92,92,2.6,2.6,red)
+    path((165,41), (165,66), edge=light, width=1.05)
+    oval(165,42,1.8,1.8,light)
+    path((165,64), (165,81), edge=coral, width=1.7)
+    oval(165,72,5.4,6.3,coral,light,1)
+    path((160,72), (170,72), edge=pale, width=2.7)
+    path((165,81), (164,86,157,88,154,86), edge=muted, width=1)
+    path((66,87), (69,91,73,88,78,85), (86,81,89,90,82,94),
+         (73,101,65,98,63,93), fill=fur, width=1.7)
+    path((83,93), (81,90), edge=red, width=1.15)
+
+    # A leaping fish and two splashes.
+    path((119,100), (127,103), (127,88,141,79,155,82),
+         (154,96,143,105,130,106), (130,114), (122,109),
+         (119,100), fill=wine, width=1.75)
+    path((130,105), (141,102,149,92,154,84), (150,99,138,105,130,105),
+         fill=red, edge=None)
+    path((138,86), (137,92,141,98,146,98), edge=coral, width=1.3)
+    oval(147,88,1.8,1.8,pale)
+    path((127,95), (123,91), (132,89), edge=coral, width=1.6)
+    path((112,116), (106,111), (113,111), (114,106), (119,113), edge=coral)
+    path((137,112), (142,108), (141,112), (151,110), (145,115), edge=red)
+    oval(113,103,1.25,1.25,light)
+    oval(155,107,1.6,1.6,red)
+    path((109,116), (95,121,160,121,148,116), edge=red, width=1.25)
+    path((117,116), (125,117,130,117,139,116), edge=light, width=1.15)
+    path((114,125), (125,128,143,127,150,124), edge=muted, width=1.25)
+    return image.resize((round(188 * scale), round(144 * scale)), Image.Resampling.LANCZOS)
+
+
+# Panel
+"""Pillow-drawn desktop controls. The game worker never touches Tk."""
+from functools import lru_cache
+from pathlib import Path
+import tkinter as tk
+
+from PIL import Image, ImageDraw, ImageFont, ImageTk
+
+
+
+W, H, SIDE, TOP, FOOT = 784, 548, 202, 76, 472
+LEFT, RIGHT, SCALE = SIDE + 24, W - 24, 2
+NAV = ('Fishing', 'Locations', 'Activity')
+BIOMES = ('Current spot', 'Town', 'The marsh', 'Crystal cave',
+          'Creek woods', 'The beach', 'Ice lake', 'Bay')
+POOLS = dict(zip(BIOMES, ('Current spot', 'Pond', 'Marsh', 'Cave pool',
+                         'Creek', 'Beach', 'Ice lake', 'Bay')))
+
+def destination(selection):
+    return ('The beach', True) if selection == 'Bay' else (selection, False)
+
+BG, SIDEBAR, CARD = '#121216', '#0E0E12', '#1A1A20'
+LINE, EDGE, HOT = '#2B2B32', '#313139', '#23232B'
+ACCENT, PINK, CHERRY = '#FF3152', '#FF5870', '#EC2143'
+WHITE, SOFT, MUTED, DIM = '#F8F7FB', '#D0CFD8', '#A4A4B2', '#777785'
+
+
+@lru_cache(maxsize=32)
+def _font(size, weight='medium'):
+    filename = {'regular': 'segoeui', 'medium': 'seguisb', 'bold': 'segoeuib',
+                'mono': 'consola', 'number': 'consolab'}[weight]
+    path = Path('C:/Windows/Fonts', filename + '.ttf')
+    try:
+        return ImageFont.truetype(str(path), round(size * SCALE))
+    except OSError:
+        return ImageFont.truetype('arial.ttf', round(size * SCALE))
+
+
+def _coords(box):
+    return tuple(round(c * SCALE) for c in box)
+
+
+def _contains(rect, x, y):
+    l, t, r, b = rect
+    return l <= x <= r and t <= y <= b
+
+
+def _two_lines(text, size, width):
+    """Wrap even a path or an unbroken error code within the allocated column."""
+    font = _font(size)
+    def fit(value, suffix=''):
+        lo, hi = 0, len(value)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if font.getlength(value[:mid] + suffix) <= width:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+    text = ' '.join(text.split())
+    limit = fit(text)
+    space = text.rfind(' ', 0, limit + 1)
+    split = space if space >= limit // 2 else limit
+    rest = text[split:].lstrip()
+    if font.getlength(rest) > width:
+        rest = rest[:fit(rest, '…')].rstrip() + '…'
+    return text[:split], rest
+
+
+class Panel:
+    """A single redraw-on-change canvas, also renderable without a window."""
+    width, height = W, H
+
+    def __init__(self, root, app):
+        self.root, self.app = root, app
+        self.tab = NAV[0]
+        self.hover = self.pressed = self.focus = self._pressed_action = None
+        self.scroll = 0
+        self.targets = {}
+        self.art = cat_art(SCALE)
+        self._stamp = None
+        if root is None:
+            return
+        root.configure(bg=BG)
+        root.resizable(False, False)
+        root.geometry(f'{W}x{H}')
+        c = self.canvas = tk.Canvas(root, width=W, height=H, highlightthickness=0,
+                                    borderwidth=0, bg=BG, takefocus=True)
+        c.pack(fill='both', expand=True)
+        self._item = c.create_image(0, 0, anchor='nw')
+        c.bind('<Motion>', self._motion)
+        c.bind('<Leave>', self._leave)
+        c.bind('<ButtonPress-1>', self._press)
+        c.bind('<ButtonRelease-1>', self._release)
+        c.bind('<MouseWheel>', self._wheel)
+        root.bind('<KeyPress>', self._key, add='+')
+        self.refresh()
+
+    def _hit(self, x, y):
+        return next((k for k, (rect, _) in self.targets.items() if _contains(rect, x, y)), None)
+
+    def _motion(self, event):
+        key = self._hit(event.x, event.y)
+        if key != self.hover:
+            self.hover = key
+            self.canvas.configure(cursor='hand2' if key else '')
+            self.refresh()
+
+    def _leave(self, _):
+        self.hover = None
+        self.refresh()
+
+    def _press(self, event):
+        self.canvas.focus_set()
+        self.focus = None
+        self.pressed = self._hit(event.x, event.y)
+        self._pressed_action = self.targets[self.pressed][1] if self.pressed else None
+        self.refresh()
+
+    def _release(self, event):
+        key, self.pressed = self.pressed, None
+        if key and key == self._hit(event.x, event.y):
+            # A worker finishing during mouse-down must never turn Stop into Start.
+            self._pressed_action()
+        self._pressed_action = None
+        self.refresh()
+
+    def _wheel(self, event):
+        if self.tab == 'Activity':
+            self.scroll += 2 if event.delta > 0 else -2
+            self.refresh()
+
+    def _key(self, event):
+        keys, key = list(self.targets), event.keysym
+        if key in ('Tab', 'ISO_Left_Tab'):
+            reverse = key == 'ISO_Left_Tab' or event.state & 1
+            idx = keys.index(self.focus) if self.focus in keys else (0 if reverse else -1)
+            self.focus = keys[(idx + (-1 if reverse else 1)) % len(keys)]
+        elif self.focus in keys and key in ('Return', 'space'):
+            self.targets[self.focus][1]()
+        elif self.tab == 'Activity' and key in ('Prior', 'Next', 'Home', 'End'):
+            self.scroll = {'Prior': self.scroll+7, 'Next': self.scroll-7,
+                           'Home': len(self.app.activity), 'End': 0}[key]
+        else:
+            return
+        self.refresh()
+        return 'break'
+
+    def _mode(self, advanced):
+        if not self.app.running:
+            self._switch_tab('Fishing')
+            self.app.set('advanced',advanced)
+
+    def _switch_tab(self, tab):
+        self.tab, self.scroll = tab, 0
+
+    def _toggle(self, name):
+        if self.app.running and name in ('auto_sell', 'return_to_spot', 'fullscreen'):
+            return
+        self.app.set(name, not self.app.get(name))
+
+    def _location(self, biome):
+        if not self.app.running:
+            self.app.set('biome', biome)
+
+    def refresh(self):
+        """Called by App on status changes and once per clock tick."""
+        if self.root is None:
+            return
+        a = self.app
+        names = ('advanced','open_crates','auto_sell','biome')
+        log = (len(a.activity), a.activity[-1] if a.activity else None) if self.tab == 'Activity' else None
+        stamp = (self.tab, self.hover, self.pressed, self.focus, self.scroll, a.running,
+                 a.paused, a.status.get(), a.caught, a.elapsed, a.christmas.is_set(),
+                 tuple(a.get(key) for key in names), a.sale_progress, log)
+        if self._stamp == stamp:
+            return
+        self._stamp = stamp
+        self._photo = ImageTk.PhotoImage(self.render(), master=self.root)
+        self.canvas.itemconfigure(self._item, image=self._photo)
+
+    # Drawing at double resolution keeps the icons, letterforms and curved edges crisp.
+    def _rect(self, box, fill, radius=0, stroke=None, width=1):
+        self.d.rounded_rectangle(_coords(box), round(radius*SCALE), fill=fill,
+                                 outline=stroke, width=round(width*SCALE))
+
+    def _line(self, points, color, width=1):
+        self.d.line(_coords(points), color, round(width*SCALE), joint='curve')
+
+    def _dot(self, x, y, r, fill, stroke=None, width=1):
+        box = _coords((x-r, y-r, x+r, y+r))
+        self.d.ellipse(box, fill=fill, outline=stroke, width=round(width*SCALE))
+
+    def _text(self, x, y, text, size=15, color=WHITE, weight='medium', align='l'):
+        self.d.text(_coords((x, y-.5)), str(text), font=_font(size, weight),
+                    fill=color, anchor=align+'m')
+
+    def _keycap(self, x, y, key, vivid=False):
+        self._rect((x-14,y-10,x+14,y+10), '#AF112F' if vivid else '#24242B',
+                   5, '#FF6D82' if vivid else '#3B3B45')
+        self._text(x, y+.5, key, 12, WHITE if vivid else SOFT, 'bold', 'm')
+
+    def _icon(self, name, x, y, size=20, color=MUTED):
+        # Each symbol is centered in a 24 × 24 view box.
+        k = size / 24.
+        def box(*coords):
+            return tuple((x if i % 2 == 0 else y) + (v-12)*k for i,v in enumerate(coords))
+        def line(*coords):
+            self._line(box(*coords), color, 1.65)
+        def ring(a, b, r, solid=False):
+            self._dot(*box(a,b), r*k, color if solid else None, color, 1.75)
+        def arc(l,t,r,b,start,stop):
+            self.d.arc(_coords(box(l,t,r,b)),start,stop,fill=color,width=round(1.65*SCALE))
+        if name == 'Fishing':
+            line(3,21,15,9,18,7,21,6,21,15)
+            ring(8,17,2.8)
+            arc(16,12,21,18,0,180)
+            line(2,16,6,20)
+        elif name == 'Locations':
+            arc(4,2,20,18,148,392)
+            line(5.5,14.1,12,22,18.5,14.1)
+            ring(12,10,3)
+        elif name in ('Inventory', 'bag'):
+            self._rect(box(3.5,7,20.5,21),None,3*k,color,1.7)
+            arc(8,2,16,11,177,363)
+            line(4,12,10,14,14,14,20,12)
+            line(12,12,12,16)
+        elif name == 'Activity':
+            line(1,12,6,12,10,3,14,21,18,12,23,12)
+        elif name == 'fish':
+            line(3,12,5,9,9,7,13,7,18,11,22,7,22,17,18,13,13,17,9,17,5,15,3,12)
+            ring(8,11,1,True)
+        elif name == 'clock':
+            ring(12,12,9.5)
+            line(12,6,12,12,16,14)
+        elif name == 'delay':
+            ring(12,13.5,8.3)
+            line(9,2,15,2)
+            line(12,2,12,5)
+            line(12,13.5,16,10)
+        elif name == 'target':
+            ring(12,12,8.1)
+            ring(12,12,2.3,True)
+            for a,b,c,d in [(1,12,6,12),(18,12,23,12),(12,1,12,6),(12,18,12,23)]:
+                line(a,b,c,d)
+        elif name == 'hook':
+            ring(16,5,2.7)
+            line(16,8,16,15)
+            arc(4,9,17,22,0,180)
+            line(4.5,15,4.5,11,8.5,15)
+        elif name == 'reel':
+            ring(11,11,8.4)
+            ring(11,11,4.4)
+            line(11,11,19,19)
+            ring(20,20,2,True)
+        elif name == 'steps':
+            ring(14,4,2)
+            line(4,11,8,7,12,8,15,12,20,12)
+            line(12,8,10,14,15,17,16,22)
+            line(10,14,8,19,4,22)
+        elif name == 'snow':
+            line(12,1,12,23)
+            line(8,4,12,7,16,4)
+            line(8,20,12,17,16,20)
+            line(2,6,22,18)
+            line(2,18,22,6)
+            line(3,11,7,9,7,4.5)
+            line(17,19.5,17,15,21,13)
+            line(3,13,7,15,7,19.5)
+            line(17,4.5,17,9,21,11)
+        elif name == 'crate':
+            line(3,7,12,2,21,7,21,17,12,22,3,17,3,7,12,12,21,7)
+            line(12,12,12,22)
+            line(7,5,16,10)
+        elif name == 'coins':
+            ring(9,9,6.7)
+            arc(8,8,22,22,274,536)
+            line(9,6,9,12)
+        elif name == 'return':
+            line(8,4,3,9,8,14)
+            line(3,9,16,9)
+            arc(10,9,21,20,270,450)
+            line(15,19.5,8,19.5)
+        elif name == 'lock':
+            arc(7,2,17,14,180,360)
+            line(7,8,7,11,17,11,17,8)
+            self._rect(box(4,10,20,21),None,2,color,1.5)
+            line(12,14,12,18)
+        elif name == 'Town':
+            line(2,11,12,3,22,11)
+            line(5,9,5,21,10,21,10,15,14,15,14,21,19,21,19,9)
+        elif name == 'Creek woods':
+            line(12,2,6,10,9,10,4,17,20,17,15,10,18,10,12,2)
+            line(12,17,12,22)
+        elif name == 'The marsh':
+            line(3,19,21,19)
+            line(7,19,6,9)
+            line(13,19,13,4)
+            line(16,19,18,12,22,9)
+            line(3,12,7,15)
+            self._rect(box(4,4,8,10),color,1.6)
+            self._rect(box(11,1,15,8),color,1.6)
+        elif name == 'The beach':
+            arc(7,5,17,15,180,360)
+            line(2,10,22,10)
+            line(12,1,12,3)
+            line(4,3,6,5)
+            line(18,5,20,3)
+            for row in [14,19]:
+                line(2,row,7,row+1.5,12,row,17,row+1.5,22,row)
+        elif name == 'Crystal cave':
+            line(3,8,7,3,17,3,21,8,12,21,3,8,21,8)
+            line(9,3,8,8,12,20,16,8,15,3)
+        elif name == 'Ice lake':
+            line(2,20,10,4,19,20,2,20)
+            line(6,12,9,13,12,11,15,13)
+            line(14,10,17,7,23,20,19,20)
+        elif name == 'Bay':
+            for row in (6,12,18):
+                line(2,row,5,row-2,9,row-2,14,row+1,18,row+1,22,row-1)
+        elif name == 'fullscreen':
+            line(3,9,3,4,9,4)
+            line(15,4,21,4,21,9)
+            line(3,15,3,20,9,20)
+            line(15,20,21,20,21,15)
+        elif name == 'info':
+            ring(12,12,9.5)
+            line(12,11,12,17)
+            ring(12,7.5,1,True)
+
+    def _switch(self, y, on, key, enabled=True):
+        x = RIGHT - 39
+        hover = self.hover == key
+        fill = (PINK if hover else CHERRY) if on else ('#53535F' if hover else '#40404B')
+        if not enabled:
+            fill = '#85334A' if on else '#303037'
+        self._rect((x-20,y-11,x+20,y+11), fill, 11)
+        self._dot(x+(9 if on else -9),y,8,WHITE if enabled else '#B4B1BE')
+
+    def _brand(self):
+        # Small cutout cat mark.
+        x, y = 22, 24
+        self.d.polygon([_coords((x+a,y+b)) for a,b in
+                        ((0,15),(2,1),(9,6),(19,6),(26,1),(28,15))], ACCENT)
+        self._rect((x,y+7,x+28,y+26), ACCENT, 10)
+        for offset in (8,20):
+            self._rect((x+offset-1.5,y+12,x+offset+1.5,y+17), SIDEBAR, 1.5)
+        self._line([x+11,y+18,x+14,y+20,x+17,y+18], SIDEBAR,1.7)
+        self._text(60,38,'MEOWFISHING',17,ACCENT,'bold')
+
+    def _sidebar(self):
+        self._rect((0,0,SIDE-1,H), SIDEBAR)
+        self._brand()
+        advanced = self.app.get('advanced')
+        for i, name in enumerate(('Simple','Advanced')):
+            x = 14 + 88*i
+            rect = (x,91,x+86,127)
+            if not self.app.running:
+                self.targets[name] = (rect, lambda v=bool(i): self._mode(v))
+            active = advanced == bool(i)
+            self._rect(rect, '#471926' if active else HOT if name == self.hover else CARD,
+                       8, '#98253F' if active else EDGE)
+            self._text(x+43,109,name,14,PINK if active else SOFT,'bold','m')
+        for i, name in enumerate(NAV if advanced else ('Fishing','Activity')):
+            y = 166 + 49*i
+            rect = (14,y-21,SIDE-14,y+21)
+            self.targets[name] = (rect, lambda n=name: self._switch_tab(n))
+            active = self.tab == name
+            if active:
+                self._rect(rect,'#36151F' if self.hover != name else '#461724',8,'#581D2C')
+                self._rect((14,y-11,17,y+11), ACCENT, 2)
+            elif self.hover == name:
+                self._rect(rect, HOT, 8)
+            self._icon(name,39,y,21,PINK if active else MUTED)
+            self._text(60,y,name,15,WHITE if active or self.hover == name else SOFT)
+        self.image.paste(self.art, _coords((7,312)), self.art)
+        a = self.app
+        rect = (15,488,SIDE-15,532)
+        self.targets['run'] = (rect, a.halt if a.running else a.start)
+        hover, down = self.hover == 'run', self.pressed == 'run'
+        if a.running:
+            self._rect(rect, '#4A1522' if hover else '#30151F', 9, CHERRY if hover else '#762036')
+            self._rect((32,504,44,516),PINK,2)
+        else:
+            fill = '#C61735' if down else ('#FF4362' if hover else '#EA1F42')
+            self._rect(rect, fill, 9, '#FF5069')
+            self.d.polygon([_coords(p) for p in [(33,503),(33,517),(45,510)]], WHITE)
+        self._text(56,510,'Stop' if a.running else 'Start',16,WHITE,'bold')
+        self._keycap(158,510,'F9' if a.running else 'F8', not a.running)
+
+    def _summary(self):
+        a = self.app
+        state = ' '.join(a.status.get().split()) or 'Ready'
+        if state.startswith(('Caught ', 'Christmas mode')) and '·' in state:
+            state = state.split('·',1)[1].strip()
+        if state.startswith('Caught ') and state[7:].strip().isdigit():
+            state = 'Catch collected'
+        if state == 'Ready':
+            state = 'Ready to fish'
+        color = '#FFA553' if a.paused else ('#40D79C' if a.running else PINK)
+        self._dot(232,27,9,'#312622' if a.paused else ('#143329' if a.running else '#391722'))
+        self._dot(232,27,4.5,color)
+        available = 284*SCALE
+        for size in (17,16,15,14):
+            if _font(size).getlength(state) <= available:
+                self._text(250,26,state,size)
+                break
+        else:
+            first, second = _two_lines(state,14,available)
+            self._text(250,16,first,14)
+            self._text(250,34,second,14)
+        biome = a.get('biome') if a.get('advanced') else 'Current spot'
+        spot = POOLS.get(biome,biome)
+        if biome == 'Bay':
+            spot = 'Bay · via The beach'
+        elif biome in ('Town', 'Crystal cave'):
+            spot = f'{biome} · {spot}'
+        self._icon('Locations',257,52,14,MUTED)
+        self._text(270,52,spot,13,MUTED)
+        for x, name, icon, value in [(568,'Catches','fish',str(a.caught)),
+                                     (665,'Elapsed','clock',a.elapsed)]:
+            self._line([x-18,19,x-18,57],EDGE)
+            self._icon(icon,x+7,24,16,MUTED)
+            self._text(x+21,24,name,12.5,MUTED)
+            self._text(x,50,value,19,WHITE,'number')
+
+    def _footer(self):
+        self._rect((SIDE+1,FOOT+1,W-1,H-1),'#16161B')
+        self._keycap(LEFT+19,510,'F8')
+        self._text(LEFT+44,510,'Start',14,SOFT)
+        self._keycap(LEFT+125,510,'F9')
+        self._text(LEFT+150,510,'Stop',14,SOFT)
+        self._text(RIGHT-4,510,'Switch away from Roblox to pause',13,MUTED,'regular','r')
+
+    def _heading(self, help_text='', locked=False):
+        self._text(LEFT,104,self.tab,24,WHITE,'bold')
+        if help_text:
+            self._text(RIGHT-1,106,help_text,13,MUTED,'regular','r')
+            if locked:
+                self._icon('lock',RIGHT-15-_font(13,'regular').getlength(help_text)/SCALE,106,14)
+
+    def _row(self, y, name, label, icon, enabled=True, note=None, available=True):
+        rect = (LEFT+2,y-21,RIGHT-2,y+21)
+        if enabled:
+            self.targets[name] = (rect, lambda: self._toggle(name))
+            if self.hover == name:
+                self._rect(rect, HOT, 8)
+        self._icon(icon,LEFT+27,y,19,SOFT if enabled else DIM)
+        self._text(LEFT+51,y-(10 if note else 0),label,15,WHITE if available else MUTED)
+        if note:
+            self._text(LEFT+51,y+11,note,12.5,MUTED,'regular')
+        self._switch(y,bool(self.app.get(name)) and available,name,enabled)
+
+    def _fishing(self):
+        a = self.app
+        self._heading('Stop to switch modes' if a.running else '')
+        if not a.get('advanced'):
+            self._rect((LEFT,132,RIGHT,323),CARD,12,EDGE)
+            self._icon('target',LEFT+32,166,24,PINK)
+            self._text(LEFT+57,166,'Fish in place',19,WHITE,'bold')
+            self._text(LEFT+23,205,'Stand by the water and point at your casting spot.',15,SOFT)
+            self._text(LEFT+23,231,'Press F8 in Roblox to keep casting there.',15,SOFT)
+            self._line([LEFT+23,259,RIGHT-23,259],LINE)
+            self._text(LEFT+23,290,'Hook, reel and collect automatically.',15,PINK)
+            self._text(LEFT+5,363,'Your position and camera controls stay untouched.',14,SOFT)
+            self._text(LEFT+5,390,'Press F9 before picking a new spot.',14,MUTED)
+            self._text(LEFT+5,433,'Advanced adds travel, water targeting and selling.',14,MUTED)
+            return
+        self._rect((LEFT,132,RIGHT,258),CARD,11,EDGE)
+        self._row(164,'open_crates','Open crates','crate')
+        self._line([LEFT+17,191,RIGHT-17,191],LINE)
+        self._row(224,'auto_sell','Auto sell at Ice Lake','coins',not a.running,
+                  'Check the bag at each cast and sell at 900 fish.')
+        self._rect((LEFT,272,RIGHT,370),'#301921',10,'#532330')
+        self._icon('info',LEFT+27,299,18,PINK)
+        self._text(LEFT+51,299,'Add all sells every eligible fish',15,PINK,'bold')
+        self._text(LEFT+19,331,'This includes fish you owned before starting.',14,SOFT)
+        self._text(LEFT+19,351,'Choose a return shore in Locations.',14,SOFT)
+        self._rect((LEFT,384,RIGHT,454),CARD,10,EDGE)
+        self._row(419,'christmas','Christmas mode','snow',True,
+                  'Fish during the first 10 minutes of each hour.')
+
+    def _locations(self):
+        running = self.app.running
+        self._heading('Stop to change locations' if running else 'Choose where to fish', running)
+        biome = self.app.get('biome')
+        icons = ('target',) + BIOMES[1:]
+        for i, name in enumerate(BIOMES):
+            x, y = LEFT + (i//4)*272, 152 + (i%4)*48
+            right = x+262
+            rect = (x,y-20,right,y+20)
+            if not running:
+                self.targets[name] = (rect,lambda b=name: self._location(b))
+            selected = biome == name
+            bg = '#31151F' if selected else (HOT if self.hover == name and not running else CARD)
+            self._rect(rect,bg,8,'#A5243E' if selected else EDGE)
+            self._icon(icons[i],x+23,y,18,PINK if selected else MUTED)
+            self._text(x+44,y,name,14.5,WHITE if selected else SOFT)
+            if name == 'Bay':
+                self._text(x+82,y,'via The beach',12.5,MUTED)
+            self._dot(right-22,y,7,bg,ACCENT if selected else '#63636F',1.5)
+            if selected:
+                self._dot(right-22,y,3.5,ACCENT)
+        self._rect((LEFT,330,RIGHT,454),CARD,10,EDGE)
+        self._text(LEFT+19,358,'Automatic setup',15,PINK,'bold')
+        self._text(LEFT+19,389,'Roblox uses a 16:9 view. Aim and recovery run automatically.',14,SOFT)
+        self._text(LEFT+19,418,'Current spot returns to the area’s usual shore after selling.',14,MUTED)
+
+    def _activity(self):
+        events = list(self.app.activity)
+        self.scroll = min(max(0,self.scroll),max(0,len(events)-7))
+        self._heading('Scroll for earlier activity' if len(events)>7 else '')
+        self._rect((LEFT,132,RIGHT,454),CARD,11,EDGE)
+        if not events:
+            cx = (LEFT+RIGHT)/2
+            self._dot(cx,257,24,'#371922')
+            self._icon('Activity',cx,257,28,PINK)
+            self._text(cx,305,'No activity yet',17,WHITE,'medium','m')
+            self._text(cx,331,'Start fishing to see your session log.',14,MUTED,'regular','m')
+            return
+        end = len(events)-self.scroll
+        for i,(timestamp,message) in enumerate(events[max(0,end-7):end]):
+            message = ' '.join(str(message).split())
+            y = 155+46*i
+            if i:
+                self._line([LEFT+17,y-23,RIGHT-17,y-23],LINE)
+            self._text(LEFT+17,y,timestamp,13,MUTED,'mono')
+            x = LEFT+102
+            if _font(14).getlength(message) <= (RIGHT-20-x)*SCALE:
+                self._text(x,y,message,14,WHITE)
+            else:
+                first, second = _two_lines(message,13,(RIGHT-20-x)*SCALE)
+                self._text(x,y-8,first,13,WHITE)
+                self._text(x,y+8,second,13,WHITE)
+        if len(events)>7:
+            h = max(20,302*7/len(events))
+            y = 444-h-(302-h)*self.scroll/(len(events)-7)
+            self._rect((RIGHT-8,y,RIGHT-5,y+h),'#62626E',2)
+
+    def render(self):
+        self.targets.clear()
+        self.image = Image.new('RGB',(W*SCALE,H*SCALE),BG)
+        self.d = ImageDraw.Draw(self.image)
+        self._sidebar()
+        self._summary()
+        {'Fishing':self._fishing, 'Locations':self._locations,
+         'Activity':self._activity}[self.tab]()
+        self._footer()
+        for y in (TOP,FOOT):
+            self._line([0,y,W,y],LINE)
+        self._line([SIDE,0,SIDE,H],LINE)
+        self._rect((0,0,W-.5,H-.5),None,0,'#46202B')
+        if self.focus in self.targets:
+            self._rect(self.targets[self.focus][0],None,8,'#FF98A7',1.25)
+        return self.image.resize((W,H), Image.Resampling.LANCZOS)
+
+
+# Controller
+class App:
+    """Own the Tk state. Only the worker reads Roblox and sends game input."""
+
+    def __init__(self, root, diagnostics):
+        self.root = root
+        self.diagnostics = diagnostics
+        self.christmas = threading.Event()
+        self.events = queue.SimpleQueue()
+        self.hotkeys = queue.SimpleQueue()
+        self.worker = None
+        self.run = None
+        self.stop = threading.Event()
+        self.quit_hotkeys = threading.Event()
+        self.status = tk.StringVar(root, value='Ready')
+        self.options = dict(advanced=False, open_crates=True, auto_sell=False, biome='Current spot')
+        self.paused = False
+        self.caught = 0
+        self.elapsed = '00:00:00'
+        self.activity = []
+        self.sale_progress = 0
+        self.active_time = 0.
+        self.last_tick = time.monotonic()
+        root.title('Meowfishing Macro')
+        self.panel = Panel(root, self)
+        root.protocol('WM_DELETE_WINDOW', self.close)
+        root.after_idle(self.dark_title)
+        threading.Thread(target=self.listen_hotkeys, daemon=True).start()
+        self.poll()
+
+    @property
+    def running(self):
+        return self.worker is not None
+
+    def dark_title(self):
+        try:
+            hwnd = int(self.root.wm_frame(), 0)
+            dark = wt.BOOL(True)
+            set_attribute = api(ct.WinDLL('dwmapi'), 'DwmSetWindowAttribute', ct.c_long,
+                                wt.HWND, wt.DWORD, ct.c_void_p, wt.DWORD)
+            if set_attribute(hwnd, 20, ct.byref(dark), ct.sizeof(dark)):
+                set_attribute(hwnd, 19, ct.byref(dark), ct.sizeof(dark))
+        except (OSError, AttributeError, ValueError, tk.TclError):
+            pass
+
+    def get(self, name):
+        if name == 'christmas':
+            return self.christmas.is_set()
+        return self.options[name]
+
+    def set(self, name, value):
+        if name == 'christmas':
+            if bool(value) != self.christmas.is_set():
+                self.toggle_christmas()
+            return
+        if self.running and name != 'open_crates':
+            return
+        self.options[name] = value
+        if self.running:
+            self.run.open_crates = value
+        self.panel.refresh()
+
+    def listen_hotkeys(self):
+        message = wt.MSG()
+        hotkey_message = 0x0312
+        keys = [key for key in (F8, F9) if register_hotkey(None, key, 0x4000, key)]
+        if len(keys) < 2:
+            self.events.put('A hotkey is in use. The GUI buttons are available.')
+        try:
+            while not self.quit_hotkeys.is_set():
+                while peek_message(ct.byref(message), None, hotkey_message, hotkey_message, 1):
+                    self.hotkeys.put(message.wParam)
+                self.quit_hotkeys.wait(.012)
+        finally:
+            for key in keys:
+                unregister_hotkey(None, key)
+
+    def toggle_christmas(self):
+        if self.christmas.is_set():
+            self.christmas.clear()
+        else:
+            self.christmas.set()
+        self.panel.refresh()
+
+    def start(self):
+        if self.running:
+            return
+        hwnd = roblox_window()
+        if not hwnd:
+            self.record('Open one Roblox game window first.')
+            self.panel.refresh()
+            return
+        advanced = self.get('advanced')
+        aim = (.5,.32)
+        if foreground() != hwnd:
+            focus(hwnd)
+        elif not advanced:
+            point = wt.POINT()
+            try:
+                l,t,right,bottom = bounds(hwnd)
+            except RuntimeError as exc:
+                self.record(str(exc))
+                self.panel.refresh()
+                return
+            if get_cursor(ct.byref(point)):
+                x,y = (point.x-l)/(right-l), (point.y-t)/(bottom-t)
+                if .12 <= x <= .88 and .15 <= y <= .79:
+                    aim = x,y
+        self.stop.clear()
+        run = FishingRun(hwnd, aim, self.stop, self.events.put, self.diagnostics,
+                         self.christmas if advanced else None)
+        run.simple = not advanced
+        run.fullscreen = run.approach = run.auto_aim = advanced
+        if advanced:
+            run.auto_sell = self.get('auto_sell')
+            run.open_crates = self.get('open_crates')
+            run.biome, run.bay = destination(self.get('biome'))
+            run.sale_progress = self.sale_progress
+        self.caught = 0
+        self.active_time = 0.
+        self.elapsed = '00:00:00'
+        self.last_tick = time.monotonic()
+        self.paused = False
+        self.run = run
+        self.worker = threading.Thread(target=run.run, daemon=True)
+        self.record('Starting')
+        self.worker.start()
+        self.panel.refresh()
+
+    def halt(self):
+        if self.worker:
+            self.stop.set()
+
+    def close(self):
+        self.halt()
+        self.quit_hotkeys.set()
+        if self.worker:
+            self.worker.join()
+        self.root.destroy()
+
+    def record(self, message):
+        if self.diagnostics:
+            with (self.diagnostics / 'status.txt').open('a', encoding='utf-8') as log:
+                log.write(message + '\n')
+        count, separator, detail = message.partition('·')
+        if count.startswith('Caught ') and count[7:].strip().isdigit():
+            if separator:
+                message = detail.strip()
+            else:
+                total = int(count[7:])
+                if self.get('advanced') and self.get('auto_sell'):
+                    self.sale_progress += max(0, total - self.caught)
+                self.caught = total
+        if message == 'Sale complete':
+            self.sale_progress = 0
+        self.paused = message.startswith('Paused')
+        if self.status.get() == message:
+            return False
+        self.status.set(message)
+        if message.startswith('Christmas mode · Waiting for') and self.activity:
+            if self.activity[-1][1].startswith('Christmas mode · Waiting for'):
+                self.activity.pop()
+        self.activity.append((time.strftime('%H:%M:%S'), message))
+        del self.activity[:-150]
+        return True
+
+    def tick(self):
+        now = time.monotonic()
+        if not self.paused:
+            self.active_time += now - self.last_tick
+        self.last_tick = now
+        hours, seconds = divmod(int(self.active_time), 3600)
+        minutes, seconds = divmod(seconds, 60)
+        value = f'{hours:02d}:{minutes:02d}:{seconds:02d}'
+        if value == self.elapsed:
+            return False
+        self.elapsed = value
+        return True
+
+    def poll(self):
+        while not self.hotkeys.empty():
+            key = self.hotkeys.get()
+            if key == F9:
+                self.halt()
+            elif key == F8 and foreground() == roblox_window():
+                self.start()
+        refresh = self.running and not self.stop.is_set() and self.tick()
+        finished = self.running and not self.worker.is_alive()
+        while not self.events.empty():
+            if self.record(self.events.get()):
+                refresh = True
+        if finished:
+            self.worker = None
+            self.run = None
+            self.paused = False
+            if self.stop.is_set() and not self.status.get().startswith('Stopped'):
+                self.record('Stopped')
+            refresh = True
+        if refresh:
+            self.panel.refresh()
+        self.root.after(24, self.poll)
+
+
+if __name__ == '__main__':
+    diagnostics = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    if diagnostics:
+        diagnostics.mkdir(parents=True, exist_ok=True)
+    root = tk.Tk()
+    app = App(root, diagnostics)
+    root.mainloop()

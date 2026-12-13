@@ -2067,8 +2067,8 @@ def stall_ui(rgb):
         tray_id = None
         header = ink[119:164, 970:1320]
         if batch and header.sum() >= 25:
-            tray_id = (np.packbits(header).tobytes() +
-                       np.packbits(ink[260:296, 840:1550]).tobytes())
+            names = np.packbits(ink[260:296, 840:1550]).tobytes()
+            tray_id = (np.packbits(header).tobytes(), int.from_bytes(names, 'big'))
         return {'tray_id': tray_id, 'x': point(1547, 56), 'tab': point(sell_tab, 57), 'scale': width / 1604,
                 'add': add_all,
                 'sell': point(1194, 701) if selected else None,
@@ -2474,6 +2474,16 @@ class Merchant:
             return None
         return self.trip.wait(inspect, timeout)
 
+    def _same_tray(self, panel):
+        observed = panel.get('tray_id')
+        if not self.tray_id or not observed:
+            return False
+        header, names = self.tray_id
+        current_header, current_names = observed
+        # At rest the price/count stay identical. A few antialiased name
+        # pixels can flicker when the mouse leaves a card.
+        return header == current_header and (names ^ current_names).bit_count() <= 6
+
     def _click(self, panel, control):
         point = panel.get(control)
         if not point or not self.trip.active():
@@ -2491,12 +2501,12 @@ class Merchant:
                 return False
             if control == 'sell':
                 return (current['selected'] and current['batch'] and current['ready']
-                        and current.get('tray_id') == self.tray_id)
+                        and self._same_tray(current))
             if control == 'add':
                 return current['selected'] and current['stock'] and self._clear(current)
             if control == 'take_back':
                 return current['selected'] and current['batch'] and (
-                    self.tray_id is None or current.get('tray_id') == self.tray_id)
+                    self.tray_id is None or self._same_tray(current))
             return control == 'x' or not current['selected']
 
         sent = self.trip.click_point(target, still_valid)
@@ -2577,7 +2587,7 @@ class Merchant:
                     return None
                 self.run.stop.wait(.2)
                 return self._panel(self._clear, 1)
-            if not current['ready'] or current.get('tray_id') != self.tray_id:
+            if not current['ready'] or not self._same_tray(current):
                 self._note('Tray changed or disabled. No further Sell clicks.')
                 return None
             self.run.report(f'Fish stall · Sell batch ({attempt}/3)')
@@ -2590,7 +2600,7 @@ class Merchant:
                 nonlocal changed
                 if self._clear(ui):
                     return True
-                if ui.get('tray_id') != self.tray_id or not ui['ready']:
+                if not self._same_tray(ui) or not ui['ready']:
                     changed = True
                 return False
 
@@ -2616,7 +2626,7 @@ class Merchant:
                 continue
             if self._clear(panel):
                 return True
-            if self.tray_id is not None and panel.get('tray_id') != self.tray_id:
+            if self.tray_id is not None and not self._same_tray(panel):
                 return False
             if self._click(panel, 'take_back') and self._panel(self._clear, 2):
                 self.run.report('Fish stall · Returned unsold tray')

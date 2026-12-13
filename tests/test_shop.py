@@ -79,12 +79,12 @@ class Shop(macro["Trip"]):
             if self.drop_add:
                 self.drop_add -= 1
             else:
-                self.tray = bytes([self.batches])
+                self.tray = (bytes([self.batches]), 0)
         elif name == "sell":
             if self.after_sell == "pause":
                 self.paused = True
             elif self.after_sell == "change":
-                self.tray = b"different fish"
+                self.tray = (b"different fish", 0)
             elif self.drop_sell:
                 self.drop_sell -= 1
             else:
@@ -153,6 +153,14 @@ class ShopTests(unittest.TestCase):
         self.assertFalse(shop.trade())
         self.assertEqual(shop.actions, ["tab", "add", "sell"])
 
+    def test_pixel_variation_allowed_only_in_names(self):
+        merchant = Merchant(Shop())
+        merchant.tray_id = (b"8 fish 7488", 0)
+        self.assertTrue(merchant._same_tray(dict(tray_id=(b"8 fish 7488", 0b101))))
+        self.assertFalse(merchant._same_tray(dict(tray_id=(b"8 fish 7489", 0))))
+        self.assertFalse(merchant._same_tray(dict(tray_id=(b"8 fish 7488", 0xffff))))
+        self.assertFalse(merchant._same_tray(dict(tray_id=None)))
+
     def test_replaced_tray_stops_retries(self):
         shop = Shop(after_sell="change")
         self.assertFalse(shop.trade())
@@ -174,7 +182,7 @@ class ShopTests(unittest.TestCase):
 
     def test_do_not_take_over_existing_tray(self):
         shop = Shop()
-        shop.tray = b"already loaded"
+        shop.tray = (b"already loaded", 0)
         self.assertFalse(shop.trade())
         self.assertEqual(shop.actions, ["tab"])
 

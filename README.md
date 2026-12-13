@@ -1,4 +1,4 @@
-# Meowfishing Macro
+# <img src="Meowfishing.png" width="56" alt=""> Meowfishing Macro
 
 [**Download the installer**](https://github.com/AloeVeraZ/meowfishing_macro/releases/latest/download/Meowfishing-Setup.cmd) · [Release notes and checksums](https://github.com/AloeVeraZ/meowfishing_macro/releases/latest) · [Install checks](https://github.com/AloeVeraZ/meowfishing_macro/actions/workflows/install.yml)
 
@@ -10,8 +10,10 @@ Download **Meowfishing-Setup.cmd** once. The same file works on both systems and
 
 | Device | How to run the downloaded file | Where to find the app |
 | --- | --- | --- |
-| Windows 10 or 11, x64 or ARM64 | Double-click **Meowfishing-Setup.cmd** | Desktop and Start menu |
+| Windows 10 or 11, x64 or ARM64 | Double-click **Meowfishing-Setup.cmd** | Start menu and optional desktop shortcut |
 | macOS 14+, Apple Silicon or Intel | In Terminal run `bash ~/Downloads/Meowfishing-Setup.cmd` | `~/Applications/Meowfishing Macro.app` |
+
+**Choose Yes at the desktop prompt** to add a shortcut with the fishing cat icon. Pressing Enter selects Yes. Choose No to skip it. If you already have a shortcut from setup, it keeps working after an update.
 
 On Mac, allow **Accessibility** and **Screen Recording** for the app when prompted and reopen it. Keep the entire game on one display. Use **Fn+F8** and **Fn+F9** if your keyboard uses the function row for media controls. If macOS restricts key monitoring, use the panel buttons.
 
@@ -56,7 +58,7 @@ Simple leaves movement and camera controls alone. Press **F9** before changing a
 
 ## Updates and removal
 
-Close the macro before installing an update. Run the latest installer again. On Windows, remove the app's shortcuts and its folder at `%LOCALAPPDATA%\Programs\MeowfishingMacro` to uninstall. On macOS, remove `~/Applications/Meowfishing Macro.app`. The Mac launcher writes startup errors to `~/Library/Logs/Meowfishing Macro.log`.
+Close the macro and download a fresh copy of the latest installer. Each downloaded script installs its own release. On Mac, remove the optional Desktop link separately when uninstalling. On Windows, remove the app's shortcuts and its folder at `%LOCALAPPDATA%\Programs\MeowfishingMacro` to uninstall. On macOS, remove `~/Applications/Meowfishing Macro.app`. The Mac launcher writes startup errors to `~/Library/Logs/Meowfishing Macro.log`.
 
 ## Verification
 
@@ -64,4 +66,4 @@ The [running-baseline tag](https://github.com/AloeVeraZ/meowfishing_macro/tree/r
 
 [GitHub Actions](https://github.com/AloeVeraZ/meowfishing_macro/actions/workflows/install.yml) exercises native installs, panel rendering, mode selection and shoreline loading on all four targets. Those checks do not run Roblox. Live fishing was tested on Windows x64. Gameplay on Windows ARM64 and macOS still needs live testing.
 
-For maintainers, `python package.py v1.0.0` creates the universal launcher, application archive and checksums in `dist/`. Publish all three together under the matching tag. Update `setup.sha256` to the launcher's digest for the published-install check.
+For maintainers, `python build_icons.py` compiles the SVG into PNG, ICNS and ICO resources using `resvg-py`. Running `python package.py v1.1.0` creates the universal launcher, application archive and checksums in `dist/`. Publish all three together under the matching tag. Update `setup.sha256` to the launcher's digest for the published-install check.

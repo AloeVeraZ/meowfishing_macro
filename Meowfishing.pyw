@@ -3516,6 +3516,12 @@ class App:
         self.active_time = 0.
         self.last_tick = time.monotonic()
         root.title('Meowfishing Macro')
+        if sys.platform == 'darwin':
+            mac_backend.set_dock_icon()
+        else:
+            icon = Path(__file__).resolve().with_name('Meowfishing.ico')
+            if icon.is_file():
+                root.iconbitmap(default=str(icon))
         self.panel = Panel(root, self)
         root.protocol('WM_DELETE_WINDOW', self.close)
         root.after_idle(self.dark_title)
@@ -3710,6 +3716,9 @@ if __name__ == '__main__':
                    and not sys.argv[1].startswith('-psn_') else None)
     if diagnostics:
         diagnostics.mkdir(parents=True, exist_ok=True)
+    if sys.platform == 'win32':
+        # Separate the macro from unrelated Python windows on the taskbar.
+        ct.windll.shell32.SetCurrentProcessExplicitAppUserModelID('Meowfishing.Macro')
     root = tk.Tk()
     app = App(root, diagnostics)
     root.mainloop()

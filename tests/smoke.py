@@ -20,6 +20,14 @@ class Preview(m['App']):
 
 
 class Checks(unittest.TestCase):
+    def test_icons(self):
+        from PIL import Image
+        with Image.open(root / "Meowfishing.ico") as icon:
+            self.assertTrue({(16, 16), (32, 32), (48, 48), (256, 256)} <= icon.info["sizes"])
+        with Image.open(root / "Meowfishing.icns") as icon, Image.open(root / "Meowfishing.png") as dock:
+            self.assertEqual(icon.size, (1024, 1024))
+            self.assertEqual(icon.convert("RGBA").tobytes(), dock.convert("RGBA").tobytes())
+
     def test_maps(self):
         digest = hashlib.sha256((root/'shorelines.npz').read_bytes()).hexdigest()
         self.assertEqual(digest, 'e9d95a137b028360b9d113861e38da137823f09035530af765872798ce1ae3c2')
@@ -33,6 +41,9 @@ class Checks(unittest.TestCase):
         window.withdraw()
         app = Preview(window, None)
         self.addCleanup(app.close)
+        if sys.platform == 'darwin':
+            dock = m['mac_backend'].AppKit.NSApplication.sharedApplication().applicationIconImage()
+            self.assertTrue(dock.isValid())
         panel = app.panel
         self.assertNotIn('Locations', panel.targets)
         self.assertFalse(app.get('auto_sell'))

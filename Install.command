@@ -31,7 +31,8 @@ case "$cpu" in
 esac
 
 src="$(cd "$(dirname "$0")" && pwd -P)"
-files=(Meowfishing.pyw shorelines.npz mac_backend.py requirements-mac.txt)
+files=(Meowfishing.pyw shorelines.npz mac_backend.py requirements-mac.txt
+       Meowfishing.icns Meowfishing.png)
 for f in "${files[@]}"; do
     [[ -f "$src/$f" ]] || fail "Missing $f. Extract the entire project folder first."
 done
@@ -112,9 +113,10 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key><string>io.github.meowfishing.macro</string>
   <key>CFBundleName</key><string>Meowfishing Macro</string>
   <key>CFBundleExecutable</key><string>Meowfishing</string>
+  <key>CFBundleIconFile</key><string>Meowfishing.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>1</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleShortVersionString</key><string>1.1.0</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
@@ -125,7 +127,7 @@ launcher="$bundle/Contents/MacOS/Meowfishing"
 cat > "$launcher" <<'LAUNCH'
 #!/bin/bash
 set -eu
-cd "$(dirname "$0")/../Resources"
+cd -P "$(dirname "$0")/../Resources"
 export TCL_LIBRARY="$PWD/python/lib/tcl9.0"
 export TK_LIBRARY="$PWD/python/lib/tk9.0"
 mkdir -p "$HOME/Library/Logs"
@@ -135,10 +137,70 @@ LAUNCH
 chmod 755 "$launcher"
 touch "$bundle/$marker"
 
+offer_shortcut() {
+    "$1/Contents/Resources/python/bin/python3.12" -I -B - "$1" "$launch" <<'PY'
+import plistlib
+import sys
+import tempfile
+from pathlib import Path
+
+import AppKit
+from Foundation import NSDesktopDirectory, NSSearchPathForDirectoriesInDomains, NSUserDomainMask
+
+bundle = Path(sys.argv[1])
+contents = bundle / "Contents"
+info = plistlib.loads((contents / "Info.plist").read_bytes())
+icon_path = contents / "Resources" / info["CFBundleIconFile"]
+app = AppKit.NSApplication.sharedApplication()
+app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
+icon = AppKit.NSImage.alloc().initWithContentsOfFile_(str(icon_path))
+if not icon or not icon.isValid():
+    raise SystemExit("Could not read the Meowfishing app icon.")
+
+def make_shortcut(desktop):
+    # A link follows the app's icon and the same installation path across updates.
+    # Never replace other items, including broken links.
+    for name in (bundle.name, "Meowfishing Macro (Shortcut).app"):
+        link = desktop / name
+        try:
+            link.symlink_to(bundle, target_is_directory=True)
+        except FileExistsError:
+            if not link.is_symlink() or link.readlink() != bundle:
+                continue
+        return link
+    raise FileExistsError("Both desktop shortcut names are already taken.")
+
+alert = AppKit.NSAlert.alloc().init()
+alert.setIcon_(icon)
+alert.setMessageText_("Add Meowfishing Macro to your Desktop?")
+alert.setInformativeText_("The app will stay in your Applications folder either way.")
+alert.addButtonWithTitle_("Yes").setKeyEquivalent_("\r")
+alert.addButtonWithTitle_("No").setKeyEquivalent_("\x1b")
+if sys.argv[2] == "0":
+    # No real Desktop access or modal dialog during automated checks.
+    with tempfile.TemporaryDirectory() as folder:
+        desktop = Path(folder)
+        link = make_shortcut(desktop)
+        assert link.samefile(bundle) and make_shortcut(desktop) == link
+        link.unlink()
+        link.write_text("unrelated")
+        assert make_shortcut(desktop).samefile(bundle)
+        assert link.read_text() == "unrelated"
+    print("App icon, Desktop prompt and shortcut checks passed")
+else:
+    app.activateIgnoringOtherApps_(True)
+    if alert.runModal() == AppKit.NSAlertFirstButtonReturn:
+        paths = NSSearchPathForDirectoriesInDomains(NSDesktopDirectory, NSUserDomainMask, True)
+        print("Desktop shortcut:", make_shortcut(Path(paths[0])))
+PY
+}
+
+if [[ "$launch" == 0 ]]; then offer_shortcut "$bundle"; fi
 if [[ -d "$target" ]]; then mv "$target" "$stage/previous"; fi
 mv "$bundle" "$target"
 printf 'Installed %s\n' "$target"
 if [[ "$launch" == 1 ]]; then
+    offer_shortcut "$target" || printf 'Desktop shortcut unavailable. Open the app in %s.\n' "$apps" >&2
     printf 'On first use, macOS may ask for Screen Recording and Accessibility access.\n'
     open "$target"
 fi

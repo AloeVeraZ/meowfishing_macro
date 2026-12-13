@@ -6,7 +6,9 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+from tempfile import TemporaryDirectory
 import tkinter as tk
+from tkinter import ttk
 
 SOURCE = Path(__file__).resolve().parent
 
@@ -32,6 +34,124 @@ def smoke_test(directory):
         window.destroy()
 
 
+def ask_desktop(icon):
+    """Offer the shortcut after successful installation. Closing means No."""
+    from PIL import Image, ImageTk
+
+    window = tk.Tk()
+    window.withdraw()
+    window.title("Meowfishing Macro Setup")
+    window.resizable(False, False)
+    window.iconbitmap(str(icon))
+    frame = ttk.Frame(window, padding=20)
+    frame.pack()
+    with Image.open(icon) as image:
+        image.thumbnail((72, 72), Image.Resampling.LANCZOS)
+        logo = ImageTk.PhotoImage(image, master=window)
+    ttk.Label(frame, image=logo).grid(row=0, column=0, rowspan=2, padx=(0, 16))
+    ttk.Label(frame, text="Add a Meowfishing Macro shortcut to your desktop?",
+              font="TkHeadingFont").grid(row=0, column=1, sticky="sw")
+    ttk.Label(frame, text="Existing shortcuts will stay up to date.").grid(
+        row=1, column=1, sticky="nw", pady=(5, 0))
+    buttons = ttk.Frame(frame)
+    buttons.grid(row=2, column=0, columnspan=2, sticky="e", pady=(16, 0))
+    answer = False
+
+    def finish(value):
+        nonlocal answer
+        answer = value
+        window.destroy()
+
+    yes = ttk.Button(buttons, text="Yes", default="active", command=lambda: finish(True))
+    yes.pack(side="left", padx=(0, 8))
+    no = ttk.Button(buttons, text="No", command=lambda: finish(False))
+    no.pack(side="left")
+    window.bind("<Return>", lambda event: finish(window.focus_get() != no))
+    window.bind("<Escape>", lambda event: finish(False))
+    window.update_idletasks()
+    x = max(0, (window.winfo_screenwidth() - window.winfo_reqwidth()) // 2)
+    y = max(0, (window.winfo_screenheight() - window.winfo_reqheight()) // 2)
+    window.geometry(f"+{x}+{y}")
+    window.deiconify()
+    window.lift()
+    yes.focus_set()
+    window.mainloop()
+    return answer
+
+
+def write_shortcuts(target, desktop, test_root=None):
+    """Always update our previous links before retiring the old install."""
+    ps = r"""
+$ErrorActionPreference='Stop'
+$shell = New-Object -ComObject WScript.Shell
+foreach ($place in 'Programs','Desktop') {
+    if ($env:MFTestRoot) {
+        $folder = Join-Path $env:MFTestRoot $place
+    } else {
+        $folder = [Environment]::GetFolderPath($place)
+    }
+    if (-not $folder) {continue}
+    $available = $null
+    $owned = @()
+    foreach ($name in 'Meowfishing Macro.lnk','Meowfishing Macro (GitHub).lnk') {
+        $path = Join-Path $folder $name
+        if (-not (Test-Path -LiteralPath $path)) {
+            if (-not $available) {$available = $path}
+            continue
+        }
+        $old = $shell.CreateShortcut($path)
+        if ($old.TargetPath.StartsWith($env:MFBase + '\build-', [StringComparison]::OrdinalIgnoreCase) -and
+            $old.TargetPath.EndsWith('\python\pythonw.exe', [StringComparison]::OrdinalIgnoreCase)) {
+            $owned += $path
+        }
+    }
+    if (-not $owned.Count) {
+        if ($place -eq 'Desktop' -and $env:MFDesktop -ne 'yes') {continue}
+        if (-not $available) {throw "Both shortcut names in $folder are already in use."}
+        $owned += $available
+    }
+    foreach ($link in $owned) {
+        $shortcut = $shell.CreateShortcut($link)
+        $shortcut.TargetPath = $env:MFPython
+        $shortcut.Arguments = '-I -B ' + [char]34 + $env:MFScript + [char]34
+        $shortcut.WorkingDirectory = $env:MFTarget
+        $shortcut.IconLocation = $env:MFIcon + ',0'
+        $shortcut.Save()
+        $saved = $shell.CreateShortcut($link)
+        if ($saved.TargetPath -ne $env:MFPython -or ($saved.IconLocation -replace ',\s*0$','') -ne $env:MFIcon) {
+            throw "Could not verify $link"
+        }
+        Write-Host "Updated $link"
+    }
+}
+"""
+    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps],
+                   check=True, env=dict(os.environ, MFBase=str(target.parent),
+                                        MFPython=str(target / "python" / "pythonw.exe"),
+                                        MFScript=str(target / "Meowfishing.pyw"),
+                                        MFTarget=str(target), MFIcon=str(target / "Meowfishing.ico"),
+                                        MFDesktop="yes" if desktop else "no",
+                                        MFTestRoot=str(test_root) if test_root else ""))
+
+
+def check_shortcuts(target):
+    """Check No, Yes, then an update without writing to the real desktop."""
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for place in ("Programs", "Desktop"):
+            (root / place).mkdir()
+        desktop = root / "Desktop" / "Meowfishing Macro.lnk"
+        write_shortcuts(target, False, root)
+        if desktop.exists() or not (root / "Programs" / desktop.name).is_file():
+            raise RuntimeError("Unexpected shortcuts after declining")
+        write_shortcuts(target, True, root)
+        if not desktop.is_file():
+            raise RuntimeError("Missing desktop shortcut")
+        write_shortcuts(target, False, root)
+        if not desktop.is_file():
+            raise RuntimeError("Existing shortcut disappeared")
+
+
 def install():
     path, arch, option = sys.argv[1:]
     if option not in ("", "--no-launch"):
@@ -46,7 +166,7 @@ def install():
     subprocess.run(pip + ["install", "--only-binary=:all:", "--require-hashes", "--no-input",
                           "--no-compile", "--no-warn-script-location", "-r", str(SOURCE / "requirements-windows.txt")], check=True)
     subprocess.run(pip + ["check"], check=True)
-    for name in ("Meowfishing.pyw", "shorelines.npz"):
+    for name in ("Meowfishing.pyw", "shorelines.npz", "Meowfishing.ico"):
         shutil.copyfile(SOURCE / name, target / name)
     smoke_test(target)
     print("Panel and shoreline data verified.")
@@ -55,37 +175,11 @@ def install():
     if not pythonw.exists():
         raise RuntimeError("Python GUI executable missing")
     if option == "--no-launch":
+        check_shortcuts(target)
         print("Test install complete:", target)
         return
     # Publish shortcuts only after the new version passes its self-test.
-    ps = r"""
-$ErrorActionPreference='Stop'
-$shell = New-Object -ComObject WScript.Shell
-foreach ($place in 'Programs','Desktop') {
-    $folder = [Environment]::GetFolderPath($place)
-    if (-not $folder) {continue}
-    $link = Join-Path $folder 'Meowfishing Macro.lnk'
-    $shortcut = $shell.CreateShortcut($link)
-    if ((Test-Path -LiteralPath $link) -and
-        -not $shortcut.TargetPath.StartsWith($env:MFBase + '\', [StringComparison]::OrdinalIgnoreCase)) {
-        Write-Host "Keeping your existing shortcut at $link"
-        $link = Join-Path $folder 'Meowfishing Macro (GitHub).lnk'
-        $shortcut = $shell.CreateShortcut($link)
-        if ((Test-Path -LiteralPath $link) -and
-            -not $shortcut.TargetPath.StartsWith($env:MFBase + '\', [StringComparison]::OrdinalIgnoreCase)) {
-            throw 'An unrelated shortcut already uses the GitHub name.'
-        }
-    }
-    $shortcut.TargetPath = $env:MFPython
-    $shortcut.Arguments = '-I -B ' + [char]34 + $env:MFScript + [char]34
-    $shortcut.WorkingDirectory = $env:MFTarget
-    $shortcut.Save()
-    Write-Host "Created $link"
-}
-"""
-    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps],
-                   check=True, env=dict(os.environ, MFBase=str(base), MFPython=str(pythonw),
-                                        MFScript=str(script), MFTarget=str(target)))
+    write_shortcuts(target, ask_desktop(target / "Meowfishing.ico"))
     (target / ".installed").touch()
     print("Installed:", target)
     subprocess.Popen([str(pythonw), "-I", "-B", str(script)], cwd=target)

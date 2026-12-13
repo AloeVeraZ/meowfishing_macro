@@ -7,6 +7,7 @@ displays so that detector results and pointer locations use the same units.
 
 import ctypes as ct
 from ctypes import wintypes as wt
+from pathlib import Path
 import threading
 import time
 
@@ -22,6 +23,14 @@ _BUNDLE = "com.roblox.RobloxPlayer"
 _local = threading.local()
 _screens = ()
 _title_height = 28
+
+
+def set_dock_icon():
+    # The bundle provides Finder's icon. Tk runs in the bundled Python process.
+    path = Path(__file__).resolve().with_name("Meowfishing.png")
+    icon = AppKit.NSImage.alloc().initWithContentsOfFile_(str(path))
+    if icon and icon.isValid():
+        AppKit.NSApplication.sharedApplication().setApplicationIconImage_(icon)
 
 
 def check_permissions():

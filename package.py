@@ -46,7 +46,7 @@ exit /b 1
 
 def build(version):
     if not re.fullmatch(r'v\d+\.\d+\.\d+', version):
-        raise ValueError('Expected a tag like v1.0.0')
+        raise ValueError('Expected a tag like v1.1.0')
     source = Path(__file__).resolve().parent
     dist = source/'dist'
     dist.mkdir(exist_ok=True)
@@ -54,9 +54,10 @@ def build(version):
     with archive.open('wb') as file, gzip.GzipFile(filename='', fileobj=file, mode='wb', mtime=0) as stream:
         with tarfile.open(mode='w|', fileobj=stream) as tar:
             for name in ('Meowfishing.pyw','mac_backend.py','shorelines.npz','Install.cmd',
-                         'Install.command','requirements-windows.txt','requirements-mac.txt','setup_windows.py'):
+                         'Install.command','requirements-windows.txt','requirements-mac.txt','setup_windows.py',
+                         'Meowfishing.png','Meowfishing.icns','Meowfishing.ico'):
                 data = (source/name).read_bytes()
-                if name != 'shorelines.npz':
+                if name.endswith(('.cmd', '.pyw', '.py', '.command', '.txt')):
                     data = data.replace(b'\r\n',b'\n')
                     if name.endswith(('.cmd','.pyw')):
                         data = data.replace(b'\n',b'\r\n')

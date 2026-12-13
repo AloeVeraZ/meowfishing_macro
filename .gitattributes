@@ -2,4 +2,7 @@
 *.cmd text eol=crlf
 *.pyw -text
 *.npz binary
+*.icns binary
+*.ico binary
+*.png binary
 *.command text eol=lf

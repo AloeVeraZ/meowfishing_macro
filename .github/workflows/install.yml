@@ -5,6 +5,11 @@ on:
     branches: [main]
     paths-ignore: ["**.md"]
   workflow_dispatch:
+    inputs:
+      published:
+        description: "Verify the published setup script"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,14 +30,27 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          .\Install.cmd --no-launch
+          if ('${{ inputs.published }}' -eq 'true') {
+            curl.exe -fsSL --retry 3 -o setup.cmd 'https://github.com/AloeVeraZ/meowfishing_macro/releases/latest/download/Meowfishing-Setup.cmd'
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            if ((Get-FileHash setup.cmd).Hash -ne (Get-Content setup.sha256)) {throw 'Installer checksum mismatch'}
+            .\setup.cmd --no-launch
+          } else {
+            .\Install.cmd --no-launch
+          }
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $runtime = Get-ChildItem "$env:LOCALAPPDATA\Programs\MeowfishingMacro\build-*\python\python.exe" | Select-Object -First 1
           & $runtime.FullName -I -B tests/smoke.py
       - name: Install for macOS
         if: runner.os == 'macOS'
         run: |
-          bash Install.command --no-launch
+          if [ "${{ inputs.published }}" = "true" ]; then
+            curl -fsSL --retry 3 -o setup.cmd 'https://github.com/AloeVeraZ/meowfishing_macro/releases/latest/download/Meowfishing-Setup.cmd'
+            echo "$(cat setup.sha256)  setup.cmd" | shasum -a 256 --check
+            bash setup.cmd --no-launch
+          else
+            bash Install.command --no-launch
+          fi
           res="$HOME/Applications/Meowfishing Macro.app/Contents/Resources"
           export TCL_LIBRARY="$res/python/lib/tcl9.0"
           export TK_LIBRARY="$res/python/lib/tk9.0"

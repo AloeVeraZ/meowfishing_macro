@@ -1,0 +1,67 @@
+# Meowfishing Macro
+
+[**Download the installer**](https://github.com/AloeVeraZ/meowfishing_macro/releases/latest/download/Meowfishing-Setup.cmd) · [Release notes and checksums](https://github.com/AloeVeraZ/meowfishing_macro/releases/latest) · [Install checks](https://github.com/AloeVeraZ/meowfishing_macro/actions/workflows/install.yml)
+
+**F8** starts fishing in Roblox. **F9** stops. Switch away from the game to pause.
+
+## Install
+
+Download **Meowfishing-Setup.cmd** once. The same file works on both systems and selects the native build automatically. You need an internet connection. Setup installs its own Python and libraries in your account. No separate Python install, administrator access or sudo is required.
+
+| Device | How to run the downloaded file | Where to find the app |
+| --- | --- | --- |
+| Windows 10 or 11, x64 or ARM64 | Double-click **Meowfishing-Setup.cmd** | Desktop and Start menu |
+| macOS 14+, Apple Silicon or Intel | In Terminal run `bash ~/Downloads/Meowfishing-Setup.cmd` | `~/Applications/Meowfishing Macro.app` |
+
+On Mac, allow **Accessibility** and **Screen Recording** for the app when prompted and reopen it. Keep the entire game on one display. Use **Fn+F8** and **Fn+F9** if your keyboard uses the function row for media controls. If macOS restricts key monitoring, use the panel buttons.
+
+A 32-bit Windows shell on a 64-bit PC selects the native runtime. [Roblox requires 64-bit Windows](https://en.help.roblox.com/hc/en-us/articles/203312800-Computer-Hardware-Operating-System-Requirements), so setup stops on a 32-bit OS.
+
+<details>
+<summary>Install from a terminal without downloading by hand</summary>
+
+Windows PowerShell
+
+```powershell
+$setup = Join-Path $env:TEMP ("Meowfishing-" + [guid]::NewGuid() + ".cmd")
+curl.exe -fsSL -o $setup https://github.com/AloeVeraZ/meowfishing_macro/releases/latest/download/Meowfishing-Setup.cmd
+if ($LASTEXITCODE -eq 0) { & $setup }
+```
+
+macOS Terminal
+
+```bash
+setup=$(mktemp) && curl -fsSL -o "$setup" https://github.com/AloeVeraZ/meowfishing_macro/releases/latest/download/Meowfishing-Setup.cmd && bash "$setup"
+```
+
+The readable [setup script template](package.py) checks the downloaded package against a pinned SHA-256 digest. The OS installers verify the standalone Python archive and use hashed package locks. For a source checkout, run `Install.cmd` on Windows or `bash Install.command` on Mac from the extracted folder.
+
+</details>
+
+## Start fishing
+
+| Simple | Advanced |
+| --- | --- |
+| ![Simple controls](docs/Simple.png) | ![Advanced controls](docs/Advanced.png) |
+| Stand by the water, point at a clear casting spot and press **F8**. Casting, hooking, reeling and collection repeat at that aim point. | Choose a shore in **Locations**. The macro adjusts the game view toward 16:9, travels, aims and recovers from misses. |
+
+Simple leaves movement and camera controls alone. Press **F9** before changing aim or modes. **Activity** shows recent events. Leave Roblox visible, focused and unobstructed. The app stops when the game closes and does not reconnect to a disconnected server.
+
+### Advanced options
+
+- **Auto sell is off by default.** Turning it on can permanently sell **every eligible fish**, including fish already in the bag. Protect anything you want to keep before enabling it.
+- The macro checks the bag before casting. It uses 900 fish as an early threshold, watches for a count that stops growing over five catches, and keeps a fallback catch counter. The threshold is not a measured inventory limit.
+- It normally travels to Ice Lake, verifies the shop, uses **Add all** and **Sell batch**, then returns to your chosen shore. **Current spot** returns to the area's usual shore after selling. Choose **Bay** for that side of the beach. If the tray state is uncertain, check the shop before restarting.
+- **Open crates** keeps the loop going through crate prompts. **Christmas mode** fishes during the first ten minutes of each hour and makes occasional standby casts.
+
+## Updates and removal
+
+Close the macro before installing an update. Run the latest installer again. On Windows, remove the app's shortcuts and its folder at `%LOCALAPPDATA%\Programs\MeowfishingMacro` to uninstall. On macOS, remove `~/Applications/Meowfishing Macro.app`. The Mac launcher writes startup errors to `~/Library/Logs/Meowfishing Macro.log`.
+
+## Verification
+
+The [running-baseline tag](https://github.com/AloeVeraZ/meowfishing_macro/tree/running-baseline) preserves the original Windows program and shoreline data byte for byte. The cross-platform release shares the fishing engine and adds a native macOS adapter. The macro uses visible game frames and keyboard and mouse input. Use it only where automation is allowed.
+
+[GitHub Actions](https://github.com/AloeVeraZ/meowfishing_macro/actions/workflows/install.yml) exercises native installs, panel rendering, mode selection and shoreline loading on all four targets. Those checks do not run Roblox. Live fishing was tested on Windows x64. Gameplay on Windows ARM64 and macOS still needs live testing.
+
+For maintainers, `python package.py v1.0.0` creates the universal launcher, application archive and checksums in `dist/`. Publish all three together under the matching tag. Update `setup.sha256` to the launcher's digest for the published-install check.

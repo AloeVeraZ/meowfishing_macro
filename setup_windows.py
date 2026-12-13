@@ -44,7 +44,7 @@ def install():
         raise RuntimeError("Wrong Python architecture")
     pip = [sys.executable, "-I", "-m", "pip", "--isolated", "--disable-pip-version-check"]
     subprocess.run(pip + ["install", "--only-binary=:all:", "--require-hashes", "--no-input",
-                          "--no-compile", "-r", str(SOURCE / "requirements-windows.txt")], check=True)
+                          "--no-compile", "--no-warn-script-location", "-r", str(SOURCE / "requirements-windows.txt")], check=True)
     subprocess.run(pip + ["check"], check=True)
     for name in ("Meowfishing.pyw", "shorelines.npz"):
         shutil.copyfile(SOURCE / name, target / name)

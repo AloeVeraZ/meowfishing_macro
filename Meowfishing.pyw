@@ -3686,7 +3686,7 @@ class App:
             key = self.hotkeys.get()
             if key == F9:
                 self.halt()
-            elif key == F8 and foreground() == roblox_window():
+            elif key == F8 and (current := foreground()) and current == roblox_window():
                 self.start()
         refresh = self.running and not self.stop.is_set() and self.tick()
         finished = self.running and not self.worker.is_alive()

@@ -1,0 +1,78 @@
+"""Build a reproducible application archive and one Windows/macOS entry script."""
+from pathlib import Path
+from hashlib import sha256
+import gzip
+import re
+import sys
+import tarfile
+import io
+
+# Lines beginning with : are batch labels. Bash runs through the first exit
+# and never reaches the Windows commands. No system Python is required.
+SETUP = r""":; set -eu
+:; umask 077
+:; export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+:; if [ "$(uname -s)" != Darwin ]; then echo 'Use Windows or macOS 14+.' >&2; exit 1; fi
+:; echo "Setting up Meowfishing Macro VERSION for macOS..."
+:; tmp=$(mktemp -d)
+:; trap 'rm -rf -- "$tmp"' EXIT
+:; curl --proto '=https' --proto-redir '=https' -fLSs --retry 3 --connect-timeout 20 -o "$tmp/package.tar.gz" 'DOWNLOAD_URL'
+:; actual=$(shasum -a 256 "$tmp/package.tar.gz" | awk '{print $1}')
+:; if [ "$actual" != 'DIGEST' ]; then echo 'Package checksum failed.' >&2; exit 1; fi
+:; tar -xzf "$tmp/package.tar.gz" -C "$tmp"
+:; /bin/bash "$tmp/Install.command" "$@"
+:; exit 0
+@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+echo Setting up Meowfishing Macro VERSION for Windows...
+set "stage=%TEMP%\meowfishing-%RANDOM%-%RANDOM%-%RANDOM%"
+mkdir "%stage%" || goto :fail
+set "archive=%stage%\package.tar.gz"
+curl.exe --proto "=https" --proto-redir "=https" -fLSs --retry 3 --connect-timeout 20 -o "%archive%" "DOWNLOAD_URL" || goto :fail
+powershell.exe -NoProfile -NonInteractive -Command "if ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::OpenRead($env:archive))).Replace('-','') -ne 'DIGEST') {throw 'Package checksum failed'}" || goto :fail
+tar.exe -xzf "%archive%" -C "%stage%" || goto :fail
+if /i "%~1"=="--no-launch" goto :test
+"%stage%\Install.cmd"
+exit /b 0
+:test
+"%stage%\Install.cmd" --no-launch
+exit /b 0
+:fail
+echo Setup failed. Check your connection and try again.
+if /i not "%~1"=="--no-launch" pause
+exit /b 1
+"""
+
+
+def build(version):
+    if not re.fullmatch(r'v\d+\.\d+\.\d+', version):
+        raise ValueError('Expected a tag like v1.0.0')
+    source = Path(__file__).resolve().parent
+    dist = source/'dist'
+    dist.mkdir(exist_ok=True)
+    archive = dist/'meowfishing_macro.tar.gz'
+    with archive.open('wb') as file, gzip.GzipFile(filename='', fileobj=file, mode='wb', mtime=0) as stream:
+        with tarfile.open(mode='w|', fileobj=stream) as tar:
+            for name in ('Meowfishing.pyw','mac_backend.py','shorelines.npz','Install.cmd',
+                         'Install.command','requirements-windows.txt','requirements-mac.txt','setup_windows.py'):
+                data = (source/name).read_bytes()
+                if name != 'shorelines.npz':
+                    data = data.replace(b'\r\n',b'\n')
+                    if name.endswith(('.cmd','.pyw')):
+                        data = data.replace(b'\n',b'\r\n')
+                meta = tarfile.TarInfo(name)
+                meta.mode = 0o755 if name == 'Install.command' else 0o644
+                meta.size = len(data)
+                tar.addfile(meta, io.BytesIO(data))
+    digest = sha256(archive.read_bytes()).hexdigest()
+    url = f'https://github.com/AloeVeraZ/meowfishing_macro/releases/download/{version}/{archive.name}'
+    script = SETUP.replace('VERSION',version).replace('DOWNLOAD_URL',url).replace('DIGEST',digest)
+    installer = dist/'Meowfishing-Setup.cmd'
+    installer.write_bytes(script.encode('ascii'))
+    files = [archive,installer]
+    (dist/'SHA256SUMS.txt').write_bytes(''.join(
+        f'{sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in files).encode('ascii'))
+
+
+if __name__ == '__main__':
+    build(sys.argv[1])

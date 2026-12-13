@@ -14,148 +14,157 @@ from PIL import Image
 from scipy import ndimage
 
 
-user32 = ct.WinDLL('user32', use_last_error=True)
-kernel32 = ct.WinDLL('kernel32', use_last_error=True)
-gdi32 = ct.WinDLL('gdi32', use_last_error=True)
-user32.SetProcessDPIAware()
-
-
-def api(dll, name, result, *arguments):
-    function = getattr(dll, name)
-    function.restype = result
-    function.argtypes = arguments
-    return function
-
-
-foreground = api(user32, 'GetForegroundWindow', wt.HWND)
-focus = api(user32, 'SetForegroundWindow', wt.BOOL, wt.HWND)
-client_rect = api(user32, 'GetClientRect', wt.BOOL, wt.HWND, ct.POINTER(wt.RECT))
-to_screen = api(user32, 'ClientToScreen', wt.BOOL, wt.HWND, ct.POINTER(wt.POINT))
-get_cursor = api(user32, 'GetCursorPos', wt.BOOL, ct.POINTER(wt.POINT))
-set_cursor = api(user32, 'SetCursorPos', wt.BOOL, ct.c_int, ct.c_int)
-mouse = api(user32, 'mouse_event', None, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, ct.c_size_t)
-keyboard = api(user32, 'keybd_event', None, wt.BYTE, wt.BYTE, wt.DWORD, ct.c_size_t)
-register_hotkey = api(user32, 'RegisterHotKey', wt.BOOL, wt.HWND, ct.c_int, wt.UINT, wt.UINT)
-unregister_hotkey = api(user32, 'UnregisterHotKey', wt.BOOL, wt.HWND, ct.c_int)
-peek_message = api(user32, 'PeekMessageW', wt.BOOL, ct.POINTER(wt.MSG), wt.HWND,
-                   wt.UINT, wt.UINT, wt.UINT)
-visible = api(user32, 'IsWindowVisible', wt.BOOL, wt.HWND)
-is_window = api(user32, 'IsWindow', wt.BOOL, wt.HWND)
-minimized = api(user32, 'IsIconic', wt.BOOL, wt.HWND)
-window_title = api(user32, 'GetWindowTextW', ct.c_int, wt.HWND, wt.LPWSTR, ct.c_int)
-window_pid = api(user32, 'GetWindowThreadProcessId', wt.DWORD, wt.HWND, ct.POINTER(wt.DWORD))
-open_process = api(kernel32, 'OpenProcess', wt.HANDLE, wt.DWORD, wt.BOOL, wt.DWORD)
-process_name = api(kernel32, 'QueryFullProcessImageNameW', wt.BOOL, wt.HANDLE,
-                   wt.DWORD, wt.LPWSTR, ct.POINTER(wt.DWORD))
-close_handle = api(kernel32, 'CloseHandle', wt.BOOL, wt.HANDLE)
-enum_callback = ct.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
-enum_windows = api(user32, 'EnumWindows', wt.BOOL, enum_callback, wt.LPARAM)
-get_dc = api(user32, 'GetDC', wt.HDC, wt.HWND)
-release_dc = api(user32, 'ReleaseDC', ct.c_int, wt.HWND, wt.HDC)
-create_dc = api(gdi32, 'CreateCompatibleDC', wt.HDC, wt.HDC)
-delete_dc = api(gdi32, 'DeleteDC', wt.BOOL, wt.HDC)
-create_dib = api(gdi32, 'CreateDIBSection', wt.HBITMAP, wt.HDC, ct.c_void_p,
-                 wt.UINT, ct.POINTER(ct.c_void_p), wt.HANDLE, wt.DWORD)
-select_object = api(gdi32, 'SelectObject', wt.HANDLE, wt.HDC, wt.HANDLE)
-delete_object = api(gdi32, 'DeleteObject', wt.BOOL, wt.HANDLE)
-copy_bits = api(gdi32, 'BitBlt', wt.BOOL, wt.HDC, ct.c_int, ct.c_int, ct.c_int,
-                ct.c_int, wt.HDC, ct.c_int, ct.c_int, wt.DWORD)
-flush_gdi = api(gdi32, 'GdiFlush', wt.BOOL)
-
-class MonitorInfo(ct.Structure):
-    _fields_ = [('size',wt.DWORD), ('monitor',wt.RECT), ('work',wt.RECT), ('flags',wt.DWORD)]
-
-monitor_for = api(user32,'MonitorFromWindow',wt.HANDLE,wt.HWND,wt.DWORD)
-monitor_info = api(user32,'GetMonitorInfoW',wt.BOOL,wt.HANDLE,ct.POINTER(MonitorInfo))
-
 F8, F9 = 0x77, 0x78
 BITE_TIMEOUT = 11.0
 SALE_AT = 900
 
 
-def roblox_window():
-    found = []
+if sys.platform == 'darwin':
+    import mac_backend
+    from mac_backend import (roblox_window, foreground, focus, is_window, minimized,
+                             bounds, get_cursor, set_cursor, mouse, keyboard, ScreenCapture)
+elif sys.platform == 'win32':
+    user32 = ct.WinDLL('user32', use_last_error=True)
+    kernel32 = ct.WinDLL('kernel32', use_last_error=True)
+    gdi32 = ct.WinDLL('gdi32', use_last_error=True)
+    user32.SetProcessDPIAware()
 
-    @enum_callback
-    def inspect(hwnd, _):
-        title = ct.create_unicode_buffer(100)
-        if not visible(hwnd) or not window_title(hwnd, title, len(title)) or title.value != 'Roblox':
+
+    def api(dll, name, result, *arguments):
+        function = getattr(dll, name)
+        function.restype = result
+        function.argtypes = arguments
+        return function
+
+
+    foreground = api(user32, 'GetForegroundWindow', wt.HWND)
+    focus = api(user32, 'SetForegroundWindow', wt.BOOL, wt.HWND)
+    client_rect = api(user32, 'GetClientRect', wt.BOOL, wt.HWND, ct.POINTER(wt.RECT))
+    to_screen = api(user32, 'ClientToScreen', wt.BOOL, wt.HWND, ct.POINTER(wt.POINT))
+    get_cursor = api(user32, 'GetCursorPos', wt.BOOL, ct.POINTER(wt.POINT))
+    set_cursor = api(user32, 'SetCursorPos', wt.BOOL, ct.c_int, ct.c_int)
+    mouse = api(user32, 'mouse_event', None, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, ct.c_size_t)
+    keyboard = api(user32, 'keybd_event', None, wt.BYTE, wt.BYTE, wt.DWORD, ct.c_size_t)
+    register_hotkey = api(user32, 'RegisterHotKey', wt.BOOL, wt.HWND, ct.c_int, wt.UINT, wt.UINT)
+    unregister_hotkey = api(user32, 'UnregisterHotKey', wt.BOOL, wt.HWND, ct.c_int)
+    peek_message = api(user32, 'PeekMessageW', wt.BOOL, ct.POINTER(wt.MSG), wt.HWND,
+                       wt.UINT, wt.UINT, wt.UINT)
+    visible = api(user32, 'IsWindowVisible', wt.BOOL, wt.HWND)
+    is_window = api(user32, 'IsWindow', wt.BOOL, wt.HWND)
+    minimized = api(user32, 'IsIconic', wt.BOOL, wt.HWND)
+    window_title = api(user32, 'GetWindowTextW', ct.c_int, wt.HWND, wt.LPWSTR, ct.c_int)
+    window_pid = api(user32, 'GetWindowThreadProcessId', wt.DWORD, wt.HWND, ct.POINTER(wt.DWORD))
+    open_process = api(kernel32, 'OpenProcess', wt.HANDLE, wt.DWORD, wt.BOOL, wt.DWORD)
+    process_name = api(kernel32, 'QueryFullProcessImageNameW', wt.BOOL, wt.HANDLE,
+                       wt.DWORD, wt.LPWSTR, ct.POINTER(wt.DWORD))
+    close_handle = api(kernel32, 'CloseHandle', wt.BOOL, wt.HANDLE)
+    enum_callback = ct.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    enum_windows = api(user32, 'EnumWindows', wt.BOOL, enum_callback, wt.LPARAM)
+    get_dc = api(user32, 'GetDC', wt.HDC, wt.HWND)
+    release_dc = api(user32, 'ReleaseDC', ct.c_int, wt.HWND, wt.HDC)
+    create_dc = api(gdi32, 'CreateCompatibleDC', wt.HDC, wt.HDC)
+    delete_dc = api(gdi32, 'DeleteDC', wt.BOOL, wt.HDC)
+    create_dib = api(gdi32, 'CreateDIBSection', wt.HBITMAP, wt.HDC, ct.c_void_p,
+                     wt.UINT, ct.POINTER(ct.c_void_p), wt.HANDLE, wt.DWORD)
+    select_object = api(gdi32, 'SelectObject', wt.HANDLE, wt.HDC, wt.HANDLE)
+    delete_object = api(gdi32, 'DeleteObject', wt.BOOL, wt.HANDLE)
+    copy_bits = api(gdi32, 'BitBlt', wt.BOOL, wt.HDC, ct.c_int, ct.c_int, ct.c_int,
+                    ct.c_int, wt.HDC, ct.c_int, ct.c_int, wt.DWORD)
+    flush_gdi = api(gdi32, 'GdiFlush', wt.BOOL)
+
+    class MonitorInfo(ct.Structure):
+        _fields_ = [('size',wt.DWORD), ('monitor',wt.RECT), ('work',wt.RECT), ('flags',wt.DWORD)]
+
+    monitor_for = api(user32,'MonitorFromWindow',wt.HANDLE,wt.HWND,wt.DWORD)
+    monitor_info = api(user32,'GetMonitorInfoW',wt.BOOL,wt.HANDLE,ct.POINTER(MonitorInfo))
+
+    def roblox_window():
+        found = []
+
+        @enum_callback
+        def inspect(hwnd, _):
+            title = ct.create_unicode_buffer(100)
+            if not visible(hwnd) or not window_title(hwnd, title, len(title)) or title.value != 'Roblox':
+                return True
+            pid = wt.DWORD()
+            window_pid(hwnd, ct.byref(pid))
+            handle = open_process(0x1000, False, pid.value)
+            if handle:
+                try:
+                    path = ct.create_unicode_buffer(1024)
+                    size = wt.DWORD(len(path))
+                    if process_name(handle, 0, path, ct.byref(size)):
+                        if Path(path.value).name.lower() == 'robloxplayerbeta.exe':
+                            found.append(hwnd)
+                finally:
+                    close_handle(handle)
             return True
-        pid = wt.DWORD()
-        window_pid(hwnd, ct.byref(pid))
-        handle = open_process(0x1000, False, pid.value)
-        if handle:
-            try:
-                path = ct.create_unicode_buffer(1024)
-                size = wt.DWORD(len(path))
-                if process_name(handle, 0, path, ct.byref(size)):
-                    if Path(path.value).name.lower() == 'robloxplayerbeta.exe':
-                        found.append(hwnd)
-            finally:
-                close_handle(handle)
-        return True
 
-    enum_windows(inspect, 0)
-    if foreground() in found:
-        return foreground()
-    return found[0] if len(found) == 1 else None
+        enum_windows(inspect, 0)
+        if foreground() in found:
+            return foreground()
+        return found[0] if len(found) == 1 else None
 
 
-def bounds(hwnd):
-    rect, origin = wt.RECT(), wt.POINT()
-    if not client_rect(hwnd, ct.byref(rect)) or not to_screen(hwnd, ct.byref(origin)):
-        raise RuntimeError('The Roblox window closed.')
-    if rect.right < 500 or rect.bottom < 360:
-        raise RuntimeError('Make the Roblox window at least 500 × 360.')
-    return origin.x, origin.y, origin.x + rect.right, origin.y + rect.bottom
+    def bounds(hwnd):
+        rect, origin = wt.RECT(), wt.POINT()
+        if not client_rect(hwnd, ct.byref(rect)) or not to_screen(hwnd, ct.byref(origin)):
+            raise RuntimeError('The Roblox window closed.')
+        if rect.right < 500 or rect.bottom < 360:
+            raise RuntimeError('Make the Roblox window at least 500 × 360.')
+        return origin.x, origin.y, origin.x + rect.right, origin.y + rect.bottom
 
 
-class ScreenCapture:
-    def __init__(self, box):
-        x0, y0, x1, y1 = box
-        self.x = x0
-        self.y = y0
-        self.width = x1 - x0
-        self.height = y1 - y0
-        self.screen = None
-        self.memory = None
-        self.bitmap = None
-        self.previous = None
+    class ScreenCapture:
+        def __init__(self, box):
+            x0, y0, x1, y1 = box
+            self.x = x0
+            self.y = y0
+            self.width = x1 - x0
+            self.height = y1 - y0
+            self.screen = None
+            self.memory = None
+            self.bitmap = None
+            self.previous = None
 
-    def __enter__(self):
-        self.screen = get_dc(None)
-        self.memory = create_dc(self.screen) if self.screen else None
-        if not self.memory:
-            self.__exit__()
-            raise RuntimeError('Could not capture Roblox.')
-        info = ct.create_string_buffer(struct.pack('<IiiHHIIiiII', 40, self.width,
-                                                  -self.height, 1, 32, 0, 0, 0, 0, 0, 0))
-        bits = ct.c_void_p()
-        self.bitmap = create_dib(self.memory, info, 0, ct.byref(bits), None, 0)
-        if not self.bitmap or not bits.value:
-            self.__exit__()
-            raise RuntimeError('Could not capture Roblox.')
-        self.previous = select_object(self.memory, self.bitmap)
-        buffer = (ct.c_ubyte * (self.width * self.height * 4)).from_address(bits.value)
-        self.pixels = np.ctypeslib.as_array(buffer).reshape(self.height, self.width, 4)
-        return self
+        def __enter__(self):
+            self.screen = get_dc(None)
+            self.memory = create_dc(self.screen) if self.screen else None
+            if not self.memory:
+                self.__exit__()
+                raise RuntimeError('Could not capture Roblox.')
+            info = ct.create_string_buffer(struct.pack('<IiiHHIIiiII', 40, self.width,
+                                                      -self.height, 1, 32, 0, 0, 0, 0, 0, 0))
+            bits = ct.c_void_p()
+            self.bitmap = create_dib(self.memory, info, 0, ct.byref(bits), None, 0)
+            if not self.bitmap or not bits.value:
+                self.__exit__()
+                raise RuntimeError('Could not capture Roblox.')
+            self.previous = select_object(self.memory, self.bitmap)
+            buffer = (ct.c_ubyte * (self.width * self.height * 4)).from_address(bits.value)
+            self.pixels = np.ctypeslib.as_array(buffer).reshape(self.height, self.width, 4)
+            return self
 
-    def __exit__(self, *_):
-        if self.previous:
-            select_object(self.memory, self.previous)
-        if self.bitmap:
-            delete_object(self.bitmap)
-        if self.memory:
-            delete_dc(self.memory)
-        if self.screen:
-            release_dc(None, self.screen)
+        def __exit__(self, *_):
+            if self.previous:
+                select_object(self.memory, self.previous)
+            if self.bitmap:
+                delete_object(self.bitmap)
+            if self.memory:
+                delete_dc(self.memory)
+            if self.screen:
+                release_dc(None, self.screen)
 
-    def read(self):
-        if not copy_bits(self.memory, 0, 0, self.width, self.height,
-                         self.screen, self.x, self.y, 0x00CC0020):
-            raise RuntimeError('Could not capture Roblox.')
-        flush_gdi()
-        return self.pixels[:, :, 2::-1]
+        def read(self):
+            if not copy_bits(self.memory, 0, 0, self.width, self.height,
+                             self.screen, self.x, self.y, 0x00CC0020):
+                raise RuntimeError('Could not capture Roblox.')
+            flush_gdi()
+            return self.pixels[:, :, 2::-1]
+
+
+else:
+    raise SystemExit('Meowfishing requires Windows or macOS.')
 
 
 def charge_meter(rgb):
@@ -791,6 +800,8 @@ class FishingRun:
         """Set up a 16:9 client once at the start of an advanced run."""
         if not self.fullscreen or not self.active():
             return
+        if sys.platform == 'darwin':
+            return mac_backend.prepare_screen(self)
         info = MonitorInfo()
         info.size = ct.sizeof(info)
         if not monitor_info(monitor_for(self.hwnd,2),ct.byref(info)):
@@ -2939,6 +2950,14 @@ WHITE, SOFT, MUTED, DIM = '#F8F7FB', '#D0CFD8', '#A4A4B2', '#777785'
 
 @lru_cache(maxsize=32)
 def _font(size, weight='medium'):
+    if sys.platform == 'darwin':
+        family = {'regular':'Arial', 'medium':'Arial', 'bold':'Arial Bold',
+                  'mono':'Courier New', 'number':'Courier New Bold'}[weight]
+        path = Path('/System/Library/Fonts/Supplemental', family + '.ttf')
+        try:
+            return ImageFont.truetype(str(path), round(size * SCALE))
+        except OSError:
+            return ImageFont.load_default(size=round(size * SCALE))
     filename = {'regular': 'segoeui', 'medium': 'seguisb', 'bold': 'segoeuib',
                 'mono': 'consola', 'number': 'consolab'}[weight]
     path = Path('C:/Windows/Fonts', filename + '.ttf')
@@ -3088,7 +3107,13 @@ class Panel:
         if self._stamp == stamp:
             return
         self._stamp = stamp
-        self._photo = ImageTk.PhotoImage(self.render(), master=self.root)
+        if sys.platform == 'darwin':
+            # Avoid passing Tk 9 interpreter pointers across Pillow's Tk 8 bridge.
+            image = self.render().convert('RGB')
+            header = f'P6 {image.width} {image.height} 255\n'.encode('ascii')
+            self._photo = tk.PhotoImage(master=self.root, data=header+image.tobytes(), format='PPM')
+        else:
+            self._photo = ImageTk.PhotoImage(self.render(), master=self.root)
         self.canvas.itemconfigure(self._item, image=self._photo)
 
     # Drawing at double resolution keeps the icons, letterforms and curved edges crisp.
@@ -3502,6 +3527,8 @@ class App:
         return self.worker is not None
 
     def dark_title(self):
+        if sys.platform == 'darwin':
+            return
         try:
             hwnd = int(self.root.wm_frame(), 0)
             dark = wt.BOOL(True)
@@ -3530,6 +3557,8 @@ class App:
         self.panel.refresh()
 
     def listen_hotkeys(self):
+        if sys.platform == 'darwin':
+            return mac_backend.listen_hotkeys(self)
         message = wt.MSG()
         hotkey_message = 0x0312
         keys = [key for key in (F8, F9) if register_hotkey(None, key, 0x4000, key)]
@@ -3554,6 +3583,12 @@ class App:
     def start(self):
         if self.running:
             return
+        if sys.platform == 'darwin':
+            message = mac_backend.check_permissions()
+            if message:
+                self.record(message)
+                self.panel.refresh()
+                return
         hwnd = roblox_window()
         if not hwnd:
             self.record('Open one Roblox game window first.')
@@ -3671,7 +3706,8 @@ class App:
 
 
 if __name__ == '__main__':
-    diagnostics = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    diagnostics = (Path(sys.argv[1]) if len(sys.argv) > 1
+                   and not sys.argv[1].startswith('-psn_') else None)
     if diagnostics:
         diagnostics.mkdir(parents=True, exist_ok=True)
     root = tk.Tk()

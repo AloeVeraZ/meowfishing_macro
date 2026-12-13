@@ -1,0 +1,144 @@
+#!/bin/bash
+# macOS, including the system Bash 3.2. Run from an extracted project folder.
+set -euo pipefail
+umask 077
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+fail() { printf 'Install failed. %s\n' "$*" >&2; exit 1; }
+[[ "$(uname -s)" == Darwin ]] || fail "Use the Windows installer on Windows."
+version="$(sw_vers -productVersion)"
+[[ "${version%%.*}" -ge 14 ]] || fail "Meowfishing needs macOS 14 Sonoma or newer."
+[[ "$EUID" != 0 ]] || fail "Run as your Mac login without sudo."
+case "${1:-}" in
+    "") launch=1 ;;
+    --no-launch) launch=0 ;;
+    *) fail "Usage: bash Install.command [--no-launch]" ;;
+esac
+
+# A Terminal running under Rosetta reports x86_64 even on Apple Silicon.
+cpu="$(uname -m)"
+if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]]; then
+    cpu=arm64
+fi
+case "$cpu" in
+    arm64)
+        platform=aarch64
+        digest=d23c2f686408b109ed02e3ad3aa23cbd7dcc2da2cc98b52a7992f1b368a74d97 ;;
+    x86_64)
+        platform=x86_64
+        digest=d642d077d284f2cb95c9ddef23f186257f3383ea6a8d249c54cb4129f6f0a88e ;;
+    *) fail "Unsupported Mac processor $cpu." ;;
+esac
+
+src="$(cd "$(dirname "$0")" && pwd -P)"
+files=(Meowfishing.pyw shorelines.npz mac_backend.py requirements-mac.txt)
+for f in "${files[@]}"; do
+    [[ -f "$src/$f" ]] || fail "Missing $f. Extract the entire project folder first."
+done
+
+apps="$HOME/Applications"
+target="$apps/Meowfishing Macro.app"
+marker=Contents/Resources/.meowfishing-install
+mkdir -p "$apps"
+if [[ -L "$target" || ( -e "$target" && ! -f "$target/$marker" ) ]]; then
+    fail "There is another item at $target. Move it aside before installing."
+fi
+stage="$(mktemp -d "$apps/.meowfishing.XXXXXXXX")"
+cleanup() {
+    if [[ -d "$stage/previous" && ! -e "$target" ]]; then
+        mv "$stage/previous" "$target" || return 1
+    fi
+    if [[ "$stage" == "$apps"/.meowfishing.???????? ]]; then
+        rm -rf -- "$stage"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+bundle="$stage/Meowfishing Macro.app"
+resources="$bundle/Contents/Resources"
+mkdir -p "$bundle/Contents/MacOS" "$resources"
+for f in "${files[@]}"; do
+    cp "$src/$f" "$resources/$f"
+done
+printf 'Installing Meowfishing Macro for macOS %s…\n' "$cpu"
+release=20261211
+url="https://github.com/astral-sh/python-build-standalone/releases/download/$release"
+archive="cpython-3.12.16%2B$release-$platform-apple-darwin-install_only.tar.gz"
+curl --proto '=https' --proto-redir '=https' --fail --show-error --location --retry 3 \
+    --connect-timeout 20 --output "$stage/runtime.tar.gz" "$url/$archive"
+actual="$(shasum -a 256 "$stage/runtime.tar.gz" | awk '{print $1}')"
+[[ "$actual" == "$digest" ]] || fail "Python download failed SHA-256 verification. Try again."
+tar -xzf "$stage/runtime.tar.gz" -C "$resources"
+
+py="$resources/python/bin/python3.12"
+export TCL_LIBRARY="$resources/python/lib/tcl9.0"
+export TK_LIBRARY="$resources/python/lib/tk9.0"
+printf 'Installing Python packages…\n'
+"$py" -I -m pip --isolated --disable-pip-version-check install --only-binary=:all: \
+    --require-hashes --no-input --no-compile -r "$resources/requirements-mac.txt"
+"$py" -I -m pip --isolated --disable-pip-version-check check
+"$py" -I -B - "$resources" "$cpu" <<'PY'
+import platform, runpy, sys, tkinter
+from pathlib import Path
+
+root = Path(sys.argv[1])
+if platform.machine() != sys.argv[2]:
+    raise SystemExit("Incorrect Python architecture.")
+sys.path.insert(0, str(root))
+app = runpy.run_path(str(root / "Meowfishing.pyw"))
+if not app["shore_data"]():
+    raise SystemExit("Shoreline data is missing.")
+# Render the actual panel without registering hotkeys or opening Roblox.
+window = tkinter.Tk()
+window.withdraw()
+try:
+    class Preview(app["App"]):
+        def listen_hotkeys(self):
+            pass
+
+    ui = Preview(window, None)
+    window.update_idletasks()
+    print("Tk", window.tk.call("package", "provide", "Tk"), "panel check passed")
+finally:
+    window.destroy()
+PY
+
+cat > "$bundle/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>io.github.meowfishing.macro</string>
+  <key>CFBundleName</key><string>Meowfishing Macro</string>
+  <key>CFBundleExecutable</key><string>Meowfishing</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+plutil -lint "$bundle/Contents/Info.plist" >/dev/null
+launcher="$bundle/Contents/MacOS/Meowfishing"
+cat > "$launcher" <<'LAUNCH'
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/../Resources"
+export TCL_LIBRARY="$PWD/python/lib/tcl9.0"
+export TK_LIBRARY="$PWD/python/lib/tk9.0"
+mkdir -p "$HOME/Library/Logs"
+exec "$PWD/python/bin/python3.12" -E -s -B "$PWD/Meowfishing.pyw" \
+    >"$HOME/Library/Logs/Meowfishing Macro.log" 2>&1
+LAUNCH
+chmod 755 "$launcher"
+touch "$bundle/$marker"
+
+if [[ -d "$target" ]]; then mv "$target" "$stage/previous"; fi
+mv "$bundle" "$target"
+printf 'Installed %s\n' "$target"
+if [[ "$launch" == 1 ]]; then
+    printf 'On first use, macOS may ask for Screen Recording and Accessibility access.\n'
+    open "$target"
+fi

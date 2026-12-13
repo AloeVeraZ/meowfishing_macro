@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.pyw -text
+*.npz binary
+*.command text eol=lf

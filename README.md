@@ -49,6 +49,10 @@ The readable [setup script template](package.py) checks the downloaded package a
 
 Simple leaves movement and camera controls alone. Press **F9** before changing aim or modes. **Activity** shows recent events. Leave Roblox visible, focused and unobstructed. The app stops when the game closes and does not reconnect to a disconnected server.
 
+### Bite prompts
+
+Both modes use the same detector on every rod. It looks for the exclamation stem above an ordinary dot, gear or charm. The detector uses the outline and position of the lower symbol instead of relying on a particular rod name or icon color. It checks for a second matching frame before hooking a visible prompt. If the camera shifts, it can use the line to find the prompt again.
+
 ### Advanced options
 
 - **Auto sell is off by default.** Turning it on can permanently sell **every eligible fish**, including fish already in the bag. Protect anything you want to keep before enabling it.
@@ -94,4 +98,4 @@ The [running-baseline tag](https://github.com/AloeVeraZ/meowfishing_macro/tree/r
 
 [GitHub Actions](https://github.com/AloeVeraZ/meowfishing_macro/actions/workflows/install.yml) exercises native installs, panel rendering, mode selection and shoreline loading on all four targets. Those checks do not run Roblox. Live fishing was tested on Windows x64. Gameplay on Windows ARM64 and macOS still needs live testing.
 
-For maintainers, `python build_icons.py` compiles the SVG into PNG, ICNS and ICO resources using `resvg-py`. Running `python package.py v1.3.1` creates the universal launcher, application archive and checksums in `dist/`. Publish all three together under the matching tag. Update `setup.sha256` to the launcher's digest for the published-install check.
+For maintainers, `python build_icons.py` compiles the SVG into PNG, ICNS and ICO resources using `resvg-py`. Running `python package.py v1.4.0` creates the universal launcher, application archive and checksums in `dist/`. Publish all three together under the matching tag. Update `setup.sha256` to the launcher's digest for the published-install check.

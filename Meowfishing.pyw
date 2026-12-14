@@ -175,7 +175,8 @@ def charge_meter(rgb):
 
 
 def bite_markers(rgb, roi=None, broad=False):
-    """Find "!" bite markers. roi=(x0, y0, x1, y1) limits the search to a small area.
+    """Find the bottom of a bite prompt, including a gear or charm in place of the dot.
+    roi=(x0, y0, x1, y1) limits the search to a small area.
 
     broad=True also accepts markers whose outer rim is a different light color
     (rare or event fish). It is only used next to the player's own bobber.
@@ -188,7 +189,7 @@ def bite_markers(rgb, roi=None, broad=False):
         if rgb.shape[0] < 12 or rgb.shape[1] < 12:
             return []
     red, green, blue = rgb.astype(np.int16).transpose(2, 0, 1)
-    light = (red >= 243) & (green >= 236) & (green <= 252) & (blue >= 218) & (blue <= 234)
+    light = (red >= 235) & (green >= 225) & (blue >= 202) & (blue <= 240)
     dark = ((red >= 35) & (red <= 49) & (green >= 27) & (green <= 41) &
             (blue >= 41) & (blue <= 55))
     if broad:
@@ -197,10 +198,20 @@ def bite_markers(rgb, roi=None, broad=False):
         light = light | ((low >= 160) & (red + green + blue >= 600) & (high - low <= 100))
         dark = dark | ((high <= 80) & (high - low <= 40))
     shadow = (red <= 96) & (green <= 96) & (blue <= 96)
-    markers = []
+    # Thin cream edges can be antialiased away on small windows. Only use
+    # this relaxed mask for stems with a matching outlined emblem below.
+    cream = (red >= 218) & (green >= 206) & (blue >= 173)
+    icons = []
+    for x, y in bite_outline(cream, frame_height=height, pixels=rgb):
+        x, y = x + left, y + top
+        if all(abs(x - px) > .035 * height or abs(y - py) > .05 * height for px, py in icons):
+            icons.append((x, y))
+    markers = icons.copy()
     for mask, inner, stripes in ((light, dark, None), (dark, None, None), (shadow, None, rgb)):
         for x, y in bite_outline(mask, inner, stripes, height):
             x, y = x + left, y + top
+            if any(abs(x - px) < .055 * height and abs(y - py) < .095 * height for px, py in icons):
+                continue
             if all(abs(x - px) > .035 * height or abs(y - py) > .05 * height for px, py in markers):
                 markers.append((x, y))
     return markers
@@ -261,10 +272,51 @@ def near(point, other, dx, dy):
 
 def above_bobber(marker, bobber):
     # The local "!" floats just above the player's own bobber.
-    return abs(marker[0] - bobber[0]) <= .035 and -.10 <= marker[1] - bobber[1] <= .03
+    return abs(marker[0] - bobber[0]) <= .035 and -.10 <= marker[1] - bobber[1] <= .05
 
 
-def bite_outline(rims, inner_rim=None, candy_cane=None, frame_height=None):
+def bite_emblem(rgb, rows, columns):
+    """Check for an outlined icon under a two-tone exclamation stem."""
+    height = rows.stop - rows.start
+    width = columns.stop - columns.start
+    if not 1.8 <= height / width <= 4.1:
+        return None
+    cx = (columns.start + columns.stop) / 2
+    # Use the stem height for scale. The angled animation changes its
+    # bounding width, and individual gear teeth can look like little dots.
+    radius = round(.61 * height)
+    left = max(0, round(cx) - radius)
+    patch = rgb[rows.start:rows.stop + height, left:round(cx) + radius]
+    # The dark outline is plum, even on an orange gear. A gray halo can
+    # otherwise connect the outline to the water or the stem.
+    r, g, b = patch.astype(np.int16).transpose(2, 0, 1)
+    high = np.maximum(np.maximum(r, g), b)
+    low = np.minimum(np.minimum(r, g), b)
+    edge = (high <= 94) & (high - low <= 47) & (b >= g) & (r >= g - 5)
+    stem = edge[height//4:3*height//4, columns.start-left:columns.stop-left]
+    mid = width//2
+    both_sides = stem[:, :mid].any(axis=1) & stem[:, mid:].any(axis=1)
+    if both_sides.mean() < .68:
+        return None
+    # Accept gold-rimmed medallions as well as plum-outlined symbols.
+    # Measure the emblem itself without matching a particular rod or motif.
+    gold = (r >= 170) & (g >= 108) & (r >= g) & (g - b >= 27) & (r - b >= 56)
+    for outline in (edge, gold):
+        labels, _ = ndimage.label(outline, structure=np.ones((3, 3), bool))
+        for i, (y, x) in enumerate(ndimage.find_objects(labels), 1):
+            w, h = x.stop - x.start, y.stop - y.start
+            if not (.38*height <= w <= .96*height and .33*height <= h <= .94*height
+                    and .58 <= w/h <= 1.65 and -.1*height <= y.start-height <= .27*height):
+                continue
+            center = left + (x.start + x.stop) / 2
+            if abs(center - cx) > .22*height:
+                continue
+            if .09 < (labels[y, x] == i).mean() < .72:
+                return round(center), rows.start + y.stop
+    return None
+
+
+def bite_outline(rims, inner_rim=None, candy_cane=None, frame_height=None, pixels=None):
     frame_height = frame_height or rims.shape[0]
     components, _ = ndimage.label(rims, structure=np.ones((3, 3), dtype=bool))
     stems, dots = [], []
@@ -280,6 +332,15 @@ def bite_outline(rims, inner_rim=None, candy_cane=None, frame_height=None):
             dots.append((label, rows, columns, width))
 
     for label, rows, columns, width in stems:
+        if pixels is not None:
+            if rows.stop - rows.start < frame_height * .058:
+                continue
+            coverage = (components[rows, columns] == label).mean()
+            if .075 <= coverage <= .48:
+                icon = bite_emblem(pixels, rows, columns)
+                if icon:
+                    yield icon
+            continue
         center_x = (columns.start + columns.stop) / 2
         for dot_label, dot_rows, dot_columns, dot_width in dots:
             gap = dot_rows.start - rows.stop
@@ -402,7 +463,7 @@ def linked_bite(rgb, anchor=None):
     h, w = rgb.shape[:2]
     if anchor is not None:
         x, y = anchor
-        area = ((x - .06) * w, (y - .36) * h, (x + .06) * w, (y + .06) * h)
+        area = ((x - .075) * w, (y - .4) * h, (x + .075) * w, (y + .085) * h)
     else:
         area = (.23 * w, 0, .90 * w, .83 * h)
     matches = []
@@ -412,9 +473,10 @@ def linked_bite(rgb, anchor=None):
             continue
         # The camera can go overhead and project the end of the line
         # slightly above the dot, particularly on the narrow Creek bridge.
-        offsets = (.022, .035, .05, .065)
+        # With a large icon the line starts right at its lower edge.
+        offsets = (0., .022, .035, .05, .065)
         if p[1] < .32:
-            offsets += (0., -.020, -.038, -.055, -.065, -.075)
+            offsets += (-.020, -.038, -.055, -.065, -.075)
         if (any(line_to_player(rgb, (p[0], p[1] + dy)) for dy in offsets)
                 or (not centered_nameplate(rgb) and offset_line(rgb,p))):
             matches.append(p)
@@ -1876,14 +1938,20 @@ class FishingRun:
                             p = own_marker(bite_markers(rgb, roi), (width,height), self.confirmed_bite)
                             if p and (self.confirmed_bite or abs(p[0]-.5) < .17):
                                 prompt = p
-                        if not prompt and bobber is not None and elapsed > 2.5:
+                        if not prompt and bobber is not None:
+                            # The camera can move our float away from a stale
+                            # lock. A line-confirmed prompt is still usable.
                             prompt = linked_bite(rgb)
                         if prompt and waiting_marker and near(prompt, waiting_marker, .035, .055):
                             self.report('Hooking waiting bite')
                             self.click(.05)
                             return prompt
                         waiting_marker = prompt
-                        next_prompt_check = elapsed + (.12 if prompt else .38)
+                        # Confirm on the next fresh frame before a short
+                        # animation ends. Never hook from a single icon.
+                        delay = .06 if prompt else .21
+                        next_prompt_check = elapsed + delay
+                        next_check = min(next_check, now + delay)
                     # Require sustained evidence of idle. Brief disappearance
                     # during a bite or a change to a temporary luck buff is normal.
                     centered = elapsed > 1.65 and bonus is not True and centered_nameplate(rgb)
@@ -1937,7 +2005,7 @@ class FishingRun:
                         # a detectable camera jerk. This also accepts
                         # "!" markers with unusual rim colors.
                         bx, by = bobber[0] * width, bobber[1] * height
-                        roi = (bx - width * .07, by - height * .40, bx + width * .07, by + height * .05)
+                        roi = (bx - width * .07, by - height * .40, bx + width * .07, by + height * .085)
                         candidates = [(x / width, y / height)
                                       for x, y in bite_markers(rgb, roi, broad=True)]
                         candidates = [point for point in candidates if above_bobber(point, bobber)]

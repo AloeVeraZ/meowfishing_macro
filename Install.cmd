@@ -3,6 +3,7 @@ setlocal EnableExtensions DisableDelayedExpansion
 rem Run from a complete extracted copy. Users need neither Python nor administrator access.
 set "src=%~dp0"
 if not exist "%src%setup_windows.py" goto :incomplete
+if not exist "%src%update_check.py" goto :incomplete
 if not exist "%src%shorelines.npz" goto :incomplete
 set "arch=%PROCESSOR_ARCHITECTURE%"
 if defined PROCESSOR_ARCHITEW6432 set "arch=%PROCESSOR_ARCHITEW6432%"
@@ -36,5 +37,5 @@ exit /b 0
 echo Extract all the project files before starting setup.
 :failed
 echo Installation failed. Check the message above.
-if /i not "%~1"=="--no-launch" pause
+if /i not "%~1"=="--no-launch" if /i not "%~1"=="--update" pause
 exit /b 1

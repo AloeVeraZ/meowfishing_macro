@@ -11,8 +11,8 @@ version="$(sw_vers -productVersion)"
 [[ "$EUID" != 0 ]] || fail "Run as your Mac login without sudo."
 case "${1:-}" in
     "") launch=1 ;;
-    --no-launch) launch=0 ;;
-    *) fail "Usage: bash Install.command [--no-launch]" ;;
+    --no-launch|--update) launch=0 ;;
+    *) fail "Usage: bash Install.command [--no-launch|--update]" ;;
 esac
 
 # A Terminal running under Rosetta reports x86_64 even on Apple Silicon.
@@ -31,7 +31,7 @@ case "$cpu" in
 esac
 
 src="$(cd "$(dirname "$0")" && pwd -P)"
-files=(Meowfishing.pyw shorelines.npz mac_backend.py requirements-mac.txt
+files=(Meowfishing.pyw update_check.py shorelines.npz mac_backend.py requirements-mac.txt
        Meowfishing.icns Meowfishing.png sale_replay.html)
 for f in "${files[@]}"; do
     [[ -f "$src/$f" ]] || fail "Missing $f. Extract the entire project folder first."
@@ -115,8 +115,8 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key><string>Meowfishing</string>
   <key>CFBundleIconFile</key><string>Meowfishing.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>8</string>
-  <key>CFBundleShortVersionString</key><string>1.4.1</string>
+  <key>CFBundleVersion</key><string>9</string>
+  <key>CFBundleShortVersionString</key><string>1.5.0</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
@@ -195,7 +195,8 @@ else:
 PY
 }
 
-if [[ "$launch" == 0 ]]; then offer_shortcut "$bundle"; fi
+# Existing Desktop links already point at the final bundle path on update.
+if [[ "${1:-}" == --no-launch ]]; then offer_shortcut "$bundle"; fi
 if [[ -d "$target" ]]; then mv "$target" "$stage/previous"; fi
 mv "$bundle" "$target"
 printf 'Installed %s\n' "$target"

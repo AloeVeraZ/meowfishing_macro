@@ -6,7 +6,7 @@ import runpy
 import sys
 import tkinter as tk
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root))
@@ -35,6 +35,41 @@ class Checks(unittest.TestCase):
         for steps, label, aim in m['ROUTES'].values():
             self.assertIn('ready_'+label, data)
             self.assertTrue(steps)
+
+    def test_update_button(self):
+        window = tk.Tk()
+        window.withdraw()
+        app = Preview(window, None)
+        self.addCleanup(app.close)
+        updates = m['update_check']
+        release = updates.Release('1.6.0', '0' * 64, 100)
+        self.assertEqual(app.panel._hit(32, 37), 'update')
+        launched = Mock()
+        # Run only the short mocked work item here, so there is no network or setup.
+        with patch('threading.Thread.start', lambda thread: thread.run()), \
+                patch.object(updates, 'check_latest', side_effect=[
+                    updates.UpdateError('No network'), None, release]), \
+                patch.object(updates, 'install_update', return_value=(['app'],root)) as install, \
+                patch.object(m['messagebox'], 'askyesno', side_effect=[False, True]), \
+                patch.object(m['subprocess'], 'Popen', launched):
+            for expected in ('offline', 'current', 'available'):
+                app.panel.targets['update'][1]()
+                self.assertEqual(app.update_state, 'checking')
+                self.assertNotIn('update', app.panel.targets)
+                app.poll()
+                self.assertEqual(app.update_state, expected)
+                install.assert_not_called()
+            app.panel.targets['update'][1]()
+            install.assert_not_called()
+            launched.assert_not_called()
+            with patch.object(app, 'close') as close:
+                app.panel.targets['update'][1]()
+                self.assertEqual(app.update_state, 'installing')
+                self.assertNotIn('update', app.panel.targets)
+                app.poll()
+                install.assert_called_once_with(release)
+                launched.assert_called_once_with(['app'], cwd=root)
+                close.assert_called_once()
 
     def test_modes(self):
         window = tk.Tk()

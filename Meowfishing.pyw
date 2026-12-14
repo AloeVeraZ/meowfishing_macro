@@ -7,11 +7,20 @@ import sys
 import threading
 import time
 import tkinter as tk
+from tkinter import messagebox
 from pathlib import Path
+import subprocess
 
 import numpy as np
 from PIL import Image
 from scipy import ndimage
+
+# The bundled Windows Python runs in isolated mode (-I).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import update_check
+finally:
+    sys.path.pop(0)
 
 
 F8, F9 = 0x77, 0x78
@@ -192,6 +201,7 @@ def bite_markers(rgb, roi=None, broad=False):
     light = (red >= 235) & (green >= 225) & (blue >= 202) & (blue <= 240)
     dark = ((red >= 35) & (red <= 49) & (green >= 27) & (green <= 41) &
             (blue >= 41) & (blue <= 55))
+    strict_light = light
     if broad:
         low = np.minimum(np.minimum(red, green), blue)
         high = np.maximum(np.maximum(red, green), blue)
@@ -202,10 +212,15 @@ def bite_markers(rgb, roi=None, broad=False):
     # this relaxed mask for stems with a matching outlined emblem below.
     cream = (red >= 218) & (green >= 206) & (blue >= 173)
     icons = []
-    for x, y in bite_outline(cream, frame_height=height, pixels=rgb):
-        x, y = x + left, y + top
-        if all(abs(x - px) > .035 * height or abs(y - py) > .05 * height for px, py in icons):
-            icons.append((x, y))
+    # Snow can merge with the relaxed rim. Retry with the narrower color
+    # range before looking for a conventional round dot.
+    for rim in (cream, strict_light):
+        for x, y in bite_outline(rim, frame_height=height, pixels=rgb):
+            x, y = x + left, y + top
+            if all(abs(x - px) > .035 * height or abs(y - py) > .05 * height for px, py in icons):
+                icons.append((x, y))
+        if icons:
+            break
     markers = icons.copy()
     for mask, inner, stripes in ((light, dark, None), (dark, None, None), (shadow, None, rgb)):
         for x, y in bite_outline(mask, inner, stripes, height):
@@ -215,6 +230,47 @@ def bite_markers(rgb, roi=None, broad=False):
             if all(abs(x - px) > .035 * height or abs(y - py) > .05 * height for px, py in markers):
                 markers.append((x, y))
     return markers
+
+
+def global_markers(rgb):
+    """Search every part of the client, then verify shapes on the original pixels."""
+    h, w = rgb.shape[:2]
+    # Each exclamation stem spans at least .058h vertically. Sample across
+    # the entire width often enough to see even a small stem on several rows.
+    step = max(2, h // 150)
+    r, g, b = rgb[::step].transpose(2, 0, 1)
+    bright = (r > 180) & (g > 166) & (b > 145)
+    dark = (r < 105) & (g < 100) & (b < 110)
+    # Find cream-to-plum and plum-to-cream transitions on the same row.
+    y, x = np.nonzero(bright[:, :-2] & (dark[:, 1:-1] | dark[:, 2:]))
+    ry, rx = np.nonzero(bright[:, 2:] & (dark[:, 1:-1] | dark[:, :-2]))
+    if not x.size or not rx.size:
+        return []
+    right = np.searchsorted(ry*w + rx, y*w + x + max(5, round(.009*h)))
+    valid = right < rx.size
+    y, x, right = y[valid], x[valid], right[valid]
+    paired = (ry[right] == y) & (rx[right] - x < .095*h)
+    grid = np.zeros((len(r), w//step + 2), np.uint8)
+    grid[y[paired], (x[paired] + rx[right[paired]] + 2)//(2*step)] = 1
+    # Permit tilt, the rounded cap and a few antialiased or obscured rows.
+    wide = ndimage.maximum_filter1d(grid, 3, axis=1, mode='constant')
+    counts = ndimage.convolve1d(wide, np.ones(9, np.uint8), axis=0, mode='constant')
+    runs = counts >= 6
+    if not runs.any():
+        return []
+    merged = ndimage.maximum_filter(runs, (9, 7), mode='constant')
+    hits = []
+    for rows, cols in ndimage.find_objects(ndimage.label(merged)[0]):
+        left, right = cols.start * step, cols.stop * step
+        area = (left - .04*h, rows.start*step - .053*h,
+                right + .04*h, rows.stop*step + .122*h)
+        for px, py in bite_markers(rgb, area):
+            # A cropped neighboring HUD element can resemble half an icon.
+            if not left - .01*h <= px <= right + .01*h:
+                continue
+            if all(abs(px-u) > .035*h or abs(py-v) > .05*h for u, v in hits):
+                hits.append((px, py))
+    return hits
 
 
 def float_pixels(rgb):
@@ -312,7 +368,7 @@ def bite_emblem(rgb, rows, columns):
             if abs(center - cx) > .22*height:
                 continue
             if .09 < (labels[y, x] == i).mean() < .72:
-                return round(center), rows.start + y.stop
+                return int(center), rows.start + y.stop
     return None
 
 
@@ -447,27 +503,37 @@ def line_to_player(rgb, point):
     offsets = np.arange(-12, 5, 2)[:, None, None]
     xs = np.rint(bx + np.cos(angles) * distance).astype(int)
     ys = np.rint(by + offsets + np.sin(angles) * distance).astype(int)
-    if xs.min() < 4 or ys.min() < 4 or xs.max() >= width - 4 or ys.max() >= height - 4:
-        return False
+    # A cast near an edge still has valid rays pointing into the window.
+    # Ignore out-of-bounds samples without wrapping negative indices.
+    visible = None
+    if xs.min() < 3 or ys.min() < 3 or xs.max() >= width - 3 or ys.max() >= height - 3:
+        visible = (xs >= 3) & (xs < width - 3) & (ys >= 3) & (ys < height - 3)
+        xs = xs.clip(3, width - 4)
+        ys = ys.clip(3, height - 4)
     # Sample cross-sections of the line. A bright reflection is much wider.
     across_x = np.rint(3 * np.sin(angles)).astype(int)
     across_y = np.rint(3 * np.cos(angles)).astype(int)
     center = rgb[ys, xs, 0].astype(np.int16)
     edge = np.maximum(rgb[ys - across_y, xs + across_x, 0],
                       rgb[ys + across_y, xs - across_x, 0])
-    return bool(((center - edge > 27) & (center > 115)).mean(axis=2).max() > .58)
+    thin = (center - edge > 27) & (center > 115)
+    if visible is not None:
+        thin &= visible
+    return bool(thin.mean(axis=2).max() > .58)
 
 
-def linked_bite(rgb, anchor=None):
-    """Check for a stationary bite after a pause, when no camera pull is visible."""
+def linked_bite(rgb, anchor=None, markers=None):
+    """Require a unique local fishing line, even at the client edges."""
     h, w = rgb.shape[:2]
-    if anchor is not None:
-        x, y = anchor
-        area = ((x - .075) * w, (y - .4) * h, (x + .075) * w, (y + .085) * h)
-    else:
-        area = (.23 * w, 0, .90 * w, .83 * h)
+    if markers is None:
+        if anchor is None:
+            markers = global_markers(rgb)
+        else:
+            x, y = anchor
+            area = ((x - .075) * w, (y - .4) * h, (x + .075) * w, (y + .085) * h)
+            markers = bite_markers(rgb, area, broad=True)
     matches = []
-    for px, py in bite_markers(rgb, area, broad=anchor is not None):
+    for px, py in markers:
         p = px / w, py / h
         if anchor is not None and not above_bobber(p, anchor):
             continue
@@ -555,8 +621,16 @@ def camera_shift(view, reference):
     return False
 
 
-def own_marker(markers, size, anchor):
+def own_marker(markers, size, anchor, frame=None):
     width, height = size
+    if frame is not None and any(y > .8 * height for _, y in markers):
+        # The rod slot and adjacent event timer can look like punctuation.
+        # Require a real line here instead of accepting camera motion alone.
+        slot = rod_slot(frame, True)
+        if slot:
+            cx, top, side = slot
+            markers = [(x, y) for x, y in markers
+                       if not (top <= y <= top + side and cx - 4.5*side <= x <= cx + 1.75*side)]
     points = [(x / width, y / height) for x, y in markers]
     if anchor is not None:
         ax, ay = anchor
@@ -1903,8 +1977,9 @@ class FishingRun:
                 while len(views) > 1 and now - views[1][0] >= .5:
                     views.popleft()
 
+                wide_markers = None
                 if now >= next_check:
-                    next_check = now + .24
+                    next_check = now + .18
                     if bounds(self.hwnd) != box:
                         self.check_existing = True
                         return False
@@ -1929,19 +2004,18 @@ class FishingRun:
                         landed = True
                         self.report(self.prefix() + 'Line out · Waiting for a bite')
                     if elapsed >= next_prompt_check:
-                        # A bite can already be waiting when we refocus, or its
-                        # short camera pull may have happened between frames.
-                        prompt = linked_bite(rgb, bobber)
+                        # Check the entire view even when the tracked float is stale.
+                        # Reuse these candidates for all paths on this frame.
+                        wide_markers = global_markers(rgb)
+                        prompt = linked_bite(rgb, markers=wide_markers)
+                        if not prompt and bobber is not None and len(wide_markers) > 1:
+                            prompt = linked_bite(rgb, bobber, wide_markers)
                         if not prompt and bobber is None and boosted and elapsed >= 2.5:
-                            # A stationary marker can survive loss of both float and line.
-                            roi = (.18*width, 0, .86*width, .83*height)
-                            p = own_marker(bite_markers(rgb, roi), (width,height), self.confirmed_bite)
-                            if p and (self.confirmed_bite or abs(p[0]-.5) < .17):
+                            # When the line disappears, require one marker near
+                            # the last catch or this cast's aim, never a HUD icon.
+                            p = own_marker(wide_markers, (width, height), self.confirmed_bite, rgb)
+                            if p and (self.confirmed_bite or near(p, self.aim, .17, .4)):
                                 prompt = p
-                        if not prompt and bobber is not None:
-                            # The camera can move our float away from a stale
-                            # lock. A line-confirmed prompt is still usable.
-                            prompt = linked_bite(rgb)
                         if prompt and waiting_marker and near(prompt, waiting_marker, .035, .055):
                             self.report('Hooking waiting bite')
                             self.click(.05)
@@ -1949,7 +2023,7 @@ class FishingRun:
                         waiting_marker = prompt
                         # Confirm on the next fresh frame before a short
                         # animation ends. Never hook from a single icon.
-                        delay = .06 if prompt else .21
+                        delay = .06 if prompt else .18
                         next_prompt_check = elapsed + delay
                         next_check = min(next_check, now + delay)
                     # Require sustained evidence of idle. Brief disappearance
@@ -2018,7 +2092,9 @@ class FishingRun:
                     if marker is None and bobber is None and now <= camera_until:
                         # Backup path (bobber hidden behind a player, or not found):
                         # a single "!" on screen during a real camera pull.
-                        marker = own_marker(bite_markers(rgb), (width, height), self.confirmed_bite)
+                        if wide_markers is None:
+                            wide_markers = global_markers(rgb)
+                        marker = own_marker(wide_markers, (width, height), self.confirmed_bite, rgb)
                     if (marker and previous_marker and abs(marker[0] - previous_marker[0]) < .035
                             and abs(marker[1] - previous_marker[1]) < .055):
                         self.click(.05)
@@ -2037,10 +2113,12 @@ class FishingRun:
             if reel_positions(frame):
                 return bobber or self.aim
             if rod_slot(frame) is True:
-                prompt = linked_bite(frame,bobber)
-                if prompt and self.active():
-                    self.click(.05)
-                    return prompt
+                prompt = linked_bite(frame)
+                if prompt and not self.stop.wait(.06) and self.active():
+                    second = linked_bite(self.capture())
+                    if second and near(second, prompt, .035, .055) and self.active():
+                        self.click(.05)
+                        return second
             self.report('Line timed out · Resetting cast')
             self.retract_pending = (boosted or adopted or bobber is not None) and lost_since is None
             # A slow bite on a verified line isn't evidence we're off the bank.
@@ -2835,7 +2913,7 @@ def offset_line(rgb, marker):
     """Look for a long, narrow fishing line displaced sideways by the cast camera."""
     h, w = rgb.shape[:2]
     x, y = round(marker[0]*w), round(marker[1]*h)
-    if not (.27 < marker[0] < .79 and .06 < marker[1] < .43):
+    if not .06 < marker[1] < .43:
         return False
     # Trace the line for one fifth of the screen. A wide highlight or the
     # edge of the pond has at most one dark side and doesn't count.
@@ -4020,7 +4098,7 @@ class Panel:
         log = (len(a.activity), a.activity[-1] if a.activity else None) if self.tab == 'Activity' else None
         stamp = (self.tab, self.hover, self.pressed, self.focus, self.scroll, a.running,
                  a.paused, a.status.get(), a.caught, a.elapsed, a.christmas.is_set(),
-                 tuple(a.get(key) for key in names), a.sale_progress, log)
+                 tuple(a.get(key) for key in names), a.sale_progress, log, a.update_state)
         if self._stamp == stamp:
             return
         self._stamp = stamp
@@ -4192,15 +4270,37 @@ class Panel:
         self._dot(x+(9 if on else -9),y,8,WHITE if enabled else '#B4B1BE')
 
     def _brand(self):
-        # Small cutout cat mark.
-        x, y = 22, 24
+        a = self.app
+        state = a.update_state
+        version = 'v' + update_check.CURRENT_VERSION
+        text, color = {
+            'ready': ('Check for updates', SOFT),
+            'checking': ('Checking GitHub…', SOFT),
+            'current': ('Up to date', '#40D79C'),
+            'available': ('Update needed', '#FF526B'),
+            'offline': ('Check failed · Retry', '#FFB45E'),
+            'installing': ('Installing update…', '#7BC5FF'),
+        }[state]
+        rect = (10, 9, SIDE-10, 67)
+        if state not in ('checking', 'installing'):
+            self.targets['update'] = (rect, a.update_clicked)
+            if self.hover == 'update':
+                self._rect(rect, HOT, 9)
+                if state == 'current':
+                    text = 'Check again'
+                elif state == 'available':
+                    text = 'Install ' + a.offer.tag
+        x, y = 21, 24
         self.d.polygon([_coords((x+a,y+b)) for a,b in
-                        ((0,15),(2,1),(9,6),(19,6),(26,1),(28,15))], ACCENT)
-        self._rect((x,y+7,x+28,y+26), ACCENT, 10)
+                        ((0,15),(2,1),(9,6),(19,6),(26,1),(28,15))], color)
+        self._rect((x,y+7,x+28,y+26), color, 10)
         for offset in (8,20):
             self._rect((x+offset-1.5,y+12,x+offset+1.5,y+17), SIDEBAR, 1.5)
         self._line([x+11,y+18,x+14,y+20,x+17,y+18], SIDEBAR,1.7)
-        self._text(60,38,'MEOWFISHING',17,ACCENT,'bold')
+        self._text(59,27,'MEOWFISHING',16,color,'bold')
+        if state in ('current','available') and self.hover != 'update':
+            text = version + ' · ' + text
+        self._text(59,49,text,12,color,'regular')
 
     def _sidebar(self):
         self._rect((0,0,SIDE-1,H), SIDEBAR)
@@ -4438,6 +4538,8 @@ class App:
         self.root = root
         self.diagnostics = diagnostics
         self.christmas = threading.Event()
+        self.update_state = 'ready'
+        self.offer = None
         self.events = queue.SimpleQueue()
         self.hotkeys = queue.SimpleQueue()
         self.worker = None
@@ -4524,8 +4626,74 @@ class App:
             self.christmas.set()
         self.panel.refresh()
 
-    def start(self):
+    def check_updates(self):
+        if self.update_state not in ('checking', 'installing'):
+            self._update_task()
+
+    def update_clicked(self):
+        if self.update_state != 'available':
+            self.check_updates()
+            return
+        offer = self.offer
+        note = 'This will restart Meowfishing.'
         if self.running:
+            note = 'This will stop fishing and restart Meowfishing.'
+        if not messagebox.askyesno('Update Meowfishing',
+                f'Install {offer.tag} from GitHub?\n\n{note}', parent=self.root):
+            return
+        if self.update_state == 'available' and self.offer == offer:
+            self.halt()
+            self._update_task(offer)
+
+    def _update_task(self, offer=None):
+        # Only the Tk thread reads or changes controls. Network and setup
+        # work never run on the capture loop or block the window.
+        self.update_state = 'installing' if offer else 'checking'
+        self.panel.refresh()
+        results = self.events
+
+        def work():
+            try:
+                value = update_check.install_update(offer) if offer else update_check.check_latest()
+            except update_check.UpdateError as exc:
+                results.put(('error', str(exc)))
+            except Exception:
+                results.put(('error', 'Could not complete the update. Please try again.'))
+            else:
+                results.put(('installed' if offer else 'checked', value))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_update(self, kind, value):
+        installing = self.update_state == 'installing'
+        if kind == 'installed':
+            command, directory = value
+            try:
+                subprocess.Popen(command, cwd=directory)
+            except OSError:
+                messagebox.showerror('Update installed',
+                    'Open the updated app from your Start menu or Applications folder.',
+                    parent=self.root)
+            self.update_state = 'current'
+            self.close()
+            return True
+        self.offer = value if kind == 'checked' else None
+        if kind == 'error':
+            self.update_state = 'offline'
+            if installing:
+                messagebox.showerror('Update failed', value, parent=self.root)
+        else:
+            self.update_state = 'available' if self.offer else 'current'
+        self.panel.refresh()
+        # Keep one timer, including after a manual retry.
+        if getattr(self, 'update_timer', None):
+            self.root.after_cancel(self.update_timer)
+        delay = 30 * 60 if kind == 'error' else 6 * 60 * 60
+        self.update_timer = self.root.after(delay * 1000, self.check_updates)
+        return False
+
+    def start(self):
+        if self.running or self.update_state == 'installing':
             return
         if sys.platform == 'darwin':
             message = mac_backend.check_permissions()
@@ -4579,6 +4747,10 @@ class App:
             self.stop.set()
 
     def close(self):
+        if self.update_state == 'installing':
+            messagebox.showinfo('Installing update',
+                                'Meowfishing will restart when setup finishes.', parent=self.root)
+            return
         self.halt()
         self.quit_hotkeys.set()
         if self.worker:
@@ -4634,7 +4806,11 @@ class App:
         refresh = self.running and not self.stop.is_set() and self.tick()
         finished = self.running and not self.worker.is_alive()
         while not self.events.empty():
-            if self.record(self.events.get()):
+            event = self.events.get()
+            if isinstance(event, tuple):
+                if self._finish_update(*event):
+                    return
+            elif self.record(event):
                 refresh = True
         if finished:
             self.worker = None
@@ -4658,4 +4834,6 @@ if __name__ == '__main__':
         ct.windll.shell32.SetCurrentProcessExplicitAppUserModelID('Meowfishing.Macro')
     root = tk.Tk()
     app = App(root, diagnostics)
+    if not diagnostics:
+        app.update_timer = root.after(750, app.check_updates)
     root.mainloop()

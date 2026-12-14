@@ -55,7 +55,7 @@ In **Simple** or **Advanced**, open **Fishing** and turn on **Christmas mode**. 
 
 ### Bite prompts
 
-Both modes use the same detector on every rod. It looks for the exclamation stem above an ordinary dot, gear or charm. The detector uses the outline and position of the lower symbol instead of relying on a particular rod name or icon color. It checks for a second matching frame before hooking a visible prompt. If the camera shifts, it can use the line to find the prompt again.
+Both modes scan the entire Roblox game window on every rod. The macro checks the whole view for likely outlines, verifies their shapes at native resolution, and keeps watching near the last known float between scans. A line near the edge can still match when part of the search area falls outside the window. Keep the prompt visible and Roblox focused. It looks for the exclamation stem above an ordinary dot, gear or charm. The detector uses the outline and position of the lower symbol instead of relying on a particular rod name or icon color. It checks for a second matching frame before hooking a visible prompt. If the camera shifts, it can use the line to find the prompt again.
 
 ### Advanced options
 
@@ -94,7 +94,15 @@ The app keeps the last three attempts, with up to 240 images per attempt. To rem
 
 ## Updates and removal
 
-Close the macro and download a fresh copy of the latest installer. Each downloaded script installs its own release. On Mac, remove the optional Desktop link separately when uninstalling. On Windows, remove the app's shortcuts and its folder at `%LOCALAPPDATA%\Programs\MeowfishingMacro` to uninstall. On macOS, remove `~/Applications/Meowfishing Macro.app`. The Mac launcher writes startup errors to `~/Library/Logs/Meowfishing Macro.log`.
+The **MEOWFISHING** logo checks the latest stable GitHub release at startup and every six hours. It shows your installed version. Click the logo to check again or install an available update.
+
+- **Green · Up to date** means the installed version is current.
+- **Red · Update needed** means a newer version is available. Click and confirm to stop fishing, verify the installer against GitHub's SHA-256 digest, and install it. The app reopens without starting a fishing session. Press **F8** when ready.
+- **Amber · Check failed** means the latest version could not be verified. Click to retry or wait for the next automatic check in 30 minutes.
+
+Checks run in the background and do not send game screenshots or fishing logs. Installation requires your confirmation. If you still have a version before 1.5.0, run the [latest installer](https://github.com/AloeVeraZ/meowfishing_macro/releases/latest/download/Meowfishing-Setup.cmd) once to get the update button. Use the same installer to recover from a failed update.
+
+On Mac, remove the optional Desktop link separately when uninstalling. On Windows, remove the app's shortcuts and its folder at `%LOCALAPPDATA%\Programs\MeowfishingMacro` to uninstall. On macOS, remove `~/Applications/Meowfishing Macro.app`. The Mac launcher writes startup errors to `~/Library/Logs/Meowfishing Macro.log`.
 
 ## Verification
 
@@ -102,4 +110,4 @@ The [running-baseline tag](https://github.com/AloeVeraZ/meowfishing_macro/tree/r
 
 [GitHub Actions](https://github.com/AloeVeraZ/meowfishing_macro/actions/workflows/install.yml) exercises native installs, panel rendering, mode selection and shoreline loading on all four targets. Those checks do not run Roblox. Live fishing was tested on Windows x64. Gameplay on Windows ARM64 and macOS still needs live testing.
 
-For maintainers, `python build_icons.py` compiles the SVG into PNG, ICNS and ICO resources using `resvg-py`. Running `python package.py v1.4.1` creates the universal launcher, application archive and checksums in `dist/`. Publish all three together under the matching tag. Update `setup.sha256` to the launcher's digest for the published-install check.
+For maintainers, `python build_icons.py` compiles the SVG into PNG, ICNS and ICO resources using `resvg-py`. Running `python package.py v1.5.0` creates the universal launcher, application archive and checksums in `dist/`. Publish all three together under the matching tag. Update `setup.sha256` to the launcher's digest for the published-install check.

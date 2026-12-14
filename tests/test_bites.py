@@ -23,11 +23,11 @@ COLORS = {"dot": (139, 154, 123), "gear": (201, 116, 59), "charm": (153, 112, 20
           "medallion": (133, 171, 224)}
 
 
-def marker_frame(size, symbol, *, stem=True):
-    """Draw at a reference height of 1080, with no rod, float or HUD cues."""
+def marker_frame(size, symbol, *, stem=True, origin=None, linked=False):
+    """Draw a prompt at (center x, stem top), optionally with a fishing line."""
     width, height = size
     scale = height / 1080
-    x, top = round(.62 * width), round(.17 * height)
+    x, top = origin or (round(.62 * width), round(.17 * height))
     image = Image.new("RGB", size, (27, 92, 137))
     draw = ImageDraw.Draw(image)
     color = COLORS.get(symbol, COLORS["gear"])
@@ -35,17 +35,21 @@ def marker_frame(size, symbol, *, stem=True):
     def point(dx, dy):
         return x + round(dx * scale), top + round(dy * scale)
 
+    bottom = 200 if symbol == "dot" else 226
+    if linked:
+        # Draw behind the emblem, including on casts below the player's rod.
+        draw.line([point(0, bottom + 10), (width // 2, round(height * .56))],
+                  fill=(164, 218, 246), width=2)
+
     if stem:
         for inset, fill in [(0, CREAM), (4, PLUM), (8, color)]:
             radius = 24 - inset
             draw.rounded_rectangle([point(-radius, inset), point(radius, 144 - inset)],
                                    radius=round(radius * scale), fill=fill)
 
-    bottom = 226
     if symbol == "dot":
         for radius, fill in [(24, CREAM), (20, PLUM), (16, color)]:
             draw.ellipse([point(-radius, 176 - radius), point(radius, 176 + radius)], fill)
-        bottom = 200
     elif symbol == "gear":
         # Each tooth is individually outlined, so fragments can resemble dots.
         for angle in range(0, 360, 45):
@@ -69,6 +73,47 @@ def marker_frame(size, symbol, *, stem=True):
 
 
 class BiteTests(unittest.TestCase):
+    def assert_marker_at(self, result, point, size):
+        self.assertIsNotNone(result)
+        x, y = point
+        width, height = size
+        self.assertAlmostEqual(result[0], x / width, delta=.008)
+        self.assertAlmostEqual(result[1], y / height, delta=.014)
+
+    def test_connected_prompt_at_each_edge_without_a_float_lock(self):
+        size = (960, 540)
+        for symbol in COLORS:
+            for origin in ((27, 114), (928, 96), (660, 0), (822, 390)):
+                with self.subTest(symbol=symbol, origin=origin):
+                    rgb, point = marker_frame(size, symbol, origin=origin, linked=True)
+                    self.assert_marker_at(macro["linked_bite"](rgb), point, size)
+
+    def test_bottom_edge_does_not_discard_valid_inward_rays(self):
+        # The icon ends at y=529 of 540. Some candidate rays point below
+        # the screen, but the actual line runs upward toward the player.
+        size = (960, 540)
+        for symbol, x in (("gear", 240), ("charm", 672)):
+            with self.subTest(symbol=symbol, x=x):
+                rgb, point = marker_frame(size, symbol, origin=(x, 416), linked=True)
+                self.assert_marker_at(macro["linked_bite"](rgb), point, size)
+
+    def test_only_one_of_two_players_has_a_confirmed_line(self):
+        size = (960, 540)
+        left, point = marker_frame(size, "gear", origin=(27, 114), linked=True)
+        for connected in (False, True):
+            with self.subTest(other_player_connected=connected):
+                other, other_point = marker_frame(size, "charm", origin=(687, 72), linked=connected)
+                scene = np.concatenate((left[:, :480], other[:, 480:]), axis=1)
+                self.assertEqual(len(bite_markers(scene)), 2)
+                result = macro["linked_bite"](scene)
+                if connected:
+                    self.assertIsNone(result, "Two plausible lines require a lock to disambiguate")
+                    for expected in (point, other_point):
+                        anchor = (expected[0] / size[0], expected[1] / size[1] + .02)
+                        self.assert_marker_at(macro["linked_bite"](scene, anchor), expected, size)
+                else:
+                    self.assert_marker_at(result, point, size)
+
     def test_marker_anchors_in_full_frame_and_local_search(self):
         for width, height in ((960, 540), (1440, 1080), (2560, 1440)):
             for symbol in COLORS:
@@ -86,16 +131,13 @@ class BiteTests(unittest.TestCase):
         # The camera can pull sideways on a bite. A marker away from the
         # last known float needs its own line and a second matching frame.
         env = macro["FishingRun"].wait_for_bite.__globals__
-        for simple in (True, False):
+        for simple, origin in ((True, None), (False, None), (True, (928, 96)), (False, (27, 114))):
             for symbol in ("gear", "charm", "medallion"):
                 for persistent in (False, True):
-                    with self.subTest(simple=simple, symbol=symbol, persistent=persistent):
-                        rgb, (x, y) = marker_frame((960, 540), symbol)
+                    with self.subTest(simple=simple, origin=origin, symbol=symbol, persistent=persistent):
+                        rgb, point = marker_frame((960, 540), symbol, origin=origin)
                         self.assertIsNone(macro["linked_bite"](rgb))
-                        image = Image.fromarray(rgb)
-                        ImageDraw.Draw(image).line([(x, y), (480, 310)], fill=CREAM, width=2)
-                        prompt = np.asarray(image)
-                        self.assertIsNotNone(macro["linked_bite"](prompt))
+                        prompt, _ = marker_frame((960, 540), symbol, origin=origin, linked=True)
                         idle, _ = marker_frame((960, 540), None, stem=False)
                         clock = SimpleNamespace(now=0.)
                         run = macro["FishingRun"](1, (.6, .4), threading.Event(), Mock(), None)
@@ -121,6 +163,8 @@ class BiteTests(unittest.TestCase):
                             result = run.wait_for_bite(5.)
                         self.assertEqual(bool(result), persistent)
                         self.assertEqual(run.click.call_count, int(persistent))
+                        if persistent:
+                            self.assert_marker_at(result, point, (960, 540))
 
     def test_isolated_components_are_not_bites(self):
         for symbol, stem in (("gear", False), ("charm", False), ("medallion", False), (None, True)):

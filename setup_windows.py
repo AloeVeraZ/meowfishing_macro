@@ -1,6 +1,7 @@
 """Second stage, executed by the verified native Python from Install.cmd."""
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import subprocess
@@ -154,11 +155,12 @@ def check_shortcuts(target):
 
 def install():
     path, arch, option = sys.argv[1:]
-    if option not in ("", "--no-launch"):
-        raise SystemExit("Use Install.cmd [--no-launch]")
+    if option not in ("", "--no-launch", "--update"):
+        raise SystemExit("Use Install.cmd [--no-launch|--update]")
     target = Path(path).resolve()
     base = (Path(os.environ["LOCALAPPDATA"]) / "Programs" / "MeowfishingMacro").resolve()
-    if target.parent != base or Path(sys.executable).resolve() != target / "python" / "python.exe":
+    if (target.parent != base or not re.fullmatch(r"build-[0-9]+-[0-9]+", target.name)
+            or Path(sys.executable).resolve() != target / "python" / "python.exe"):
         raise RuntimeError("Unexpected installation folder")
     if sysconfig.get_platform() != {"ARM64": "win-arm64", "AMD64": "win-amd64"}[arch.upper()]:
         raise RuntimeError("Wrong Python architecture")
@@ -166,7 +168,7 @@ def install():
     subprocess.run(pip + ["install", "--only-binary=:all:", "--require-hashes", "--no-input",
                           "--no-compile", "--no-warn-script-location", "-r", str(SOURCE / "requirements-windows.txt")], check=True)
     subprocess.run(pip + ["check"], check=True)
-    for name in ("Meowfishing.pyw", "shorelines.npz", "Meowfishing.ico", "sale_replay.html"):
+    for name in ("Meowfishing.pyw", "update_check.py", "shorelines.npz", "Meowfishing.ico", "sale_replay.html"):
         shutil.copyfile(SOURCE / name, target / name)
     smoke_test(target)
     print("Panel and shoreline data verified.")
@@ -179,8 +181,14 @@ def install():
         print("Test install complete:", target)
         return
     # Publish shortcuts only after the new version passes its self-test.
-    write_shortcuts(target, ask_desktop(target / "Meowfishing.ico"))
+    # False preserves and retargets any existing Desktop shortcut without creating one.
+    desktop = option != "--update" and ask_desktop(target / "Meowfishing.ico")
+    write_shortcuts(target, desktop)
     (target / ".installed").touch()
+    if option == "--update":
+        # The caller still needs its current build until it has relaunched.
+        print(f"MEOWFISHING_BUILD={target.name}", flush=True)
+        return
     print("Installed:", target)
     subprocess.Popen([str(pythonw), "-I", "-B", str(script)], cwd=target)
     # Only prune our own older installations. Locked files are left for a later update.

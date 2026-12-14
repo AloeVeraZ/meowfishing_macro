@@ -845,7 +845,7 @@ class SaleRecording:
             image.thumbnail((1280,800),Image.Resampling.BILINEAR)
             image.save(self.path/name,quality=86)
             self.images.append(name)
-            self.note('Shop view',frame=name)
+            self.note('Game view',frame=name)
             # Preserve the event log even on a very long sale. Retain the latest images.
             if len(self.images) > 240:
                 old = self.images.popleft()
@@ -1145,7 +1145,10 @@ class FishingRun:
     def _visit_stall(self):
         self.sale_interrupted = True
         trip = Trip(self)
+        return_here = self.biome == 'Current spot'
+        self.sale_recording.in_shop = True
         if self.biome == 'Current spot':
+            self.report('Checking the return area on Travel')
             menu = trip.open_map()
             place = menu.get('current') if menu else None
             if (place,False) not in ROUTES or not trip.back_to_game():
@@ -1185,6 +1188,8 @@ class FishingRun:
         if not trip.active() or not trip.back_to_game():
             self.report('Stopped · Check Roblox before restarting')
             return True
+        if not completed and return_here and not getattr(trip, 'traveled', False):
+            self.biome = 'Current spot'
         self.arrived = False
         self.travel_started = False
         self.route_phase = None
@@ -1593,7 +1598,7 @@ class FishingRun:
         return False
 
     def close_menu(self, frame):
-        if self.biome != 'Current spot' and travel_ui(frame):
+        if not self.simple and travel_ui(frame):
             # The tall full-screen Travel panel has a narrower header than
             # some other menus. Resume after switching away mid-navigation.
             if self.active() and time.monotonic() - self.last_menu >= 2:
@@ -2074,9 +2079,15 @@ from scipy import ndimage
 _STALL_WORDS = {
     'Shop / Sell': '0000009004869ac4de7d843ebd883fc2c84b008000008000',
     'E': 'fffffef80000f80000fffff07800007800007800007ffff8',
+    'Cancel': '30000278000680000683bbfe84aa7e84aa72cdaa6b73abbb',
+    'fish': '3f00c03700c03000c0ff7eff3760e3373e63370663377e63',
+    'for': '3e0000300000300000fcfc7f30c67831867030c670307c30',
+    '?': '3ffffcfc003f0003ff00fff003fc0003fc0000000000ff00',
+    '+': '001e00001e00007e00fffffffffffe007e00007e00007800',
     'Buy': '7e0000c60240fe6363c36336cf3f1c78100c000018000030',
     'Sell': '3c00cce600ccc030ccf87ccc0edccc03f0ccc746dffe7c7f',
     'Add all': '21980a71981e51987ed7b8fef5d8be95d8be9dd8bf8fb8ff',
+    'Select all': '420202e20206820306deff3e7ef22e3ad12eb7b12fef593f',
     'SELLING': 'ff9397ff93df9993dcfd93fb7d93fbb993bdffffbfffff97',
     'YOURS': '9b93e7dff3fff6f39c7473fe6473f766d3fd67debf638c96',
     'Close': 'f0000fff00ffffc3ff0ffff00ffff0ffc3ffff00fff0000f',
@@ -2136,6 +2147,91 @@ def _sell_tab_center(ink):
     return None
 
 
+def _sale_terms(ink, question=False):
+    """Read count and price as glyph shapes, independently from each rendering."""
+    spans = ndimage.binary_closing(ink.any(axis=0), np.ones(8, bool))
+    words = [ink[:, span] for span, in ndimage.find_objects(ndimage.label(spans)[0])]
+    if (len(words) != 5 or not _stall_word(words[0], 'Sell batch')
+            or not _stall_word(words[2], 'fish')):
+        return None
+    if question and not _stall_word(words[3], 'for'):
+        return None
+
+    def parts(word):
+        edges = np.flatnonzero(np.diff(np.r_[False, word.any(axis=0), False]))
+        return [word[:, a:b] for a,b in edges.reshape(-1,2)]
+
+    count = parts(words[1])
+    price = parts(words[4] if question else words[3])
+    if not 1 <= len(count) <= 4 or not 2 <= len(price) <= 11:
+        return None
+    if question:
+        if not _stall_word(price.pop(), '?'):
+            return None
+    elif not _stall_word(price.pop(0), '+'):
+        return None
+    result = []
+    for part in count + price:
+        y = np.flatnonzero(part.any(axis=1))
+        crop = part[y[0]:y[-1]+1]
+        if crop.shape[0] <= 10:
+            result.append(None)  # Decimal point or thousands separator
+            continue
+        img = Image.fromarray(crop.astype('uint8') * 255)
+        result.append(np.asarray(img.resize((12,16), Image.Resampling.BOX)) > 100)
+    if any(x is None for x in result[:len(count)]) or all(x is None for x in result[len(count):]):
+        return None
+    return len(count), result
+
+
+def _terms_match(first, second):
+    if not first or not second or first[0] != second[0] or len(first[1]) != len(second[1]):
+        return False
+    for a, b in zip(first[1], second[1]):
+        if a is None or b is None:
+            if a is not b:
+                return False
+        elif np.count_nonzero(a != b) > 34:
+            return False
+    return True
+
+
+def sale_confirmation(rgb, terms, target=None):
+    """Confirm only the offer opened by this run with a matching quantity and price."""
+    if not terms or not isinstance(rgb,np.ndarray):
+        return None
+    h,w = rgb.shape[:2]
+    r,g,b = rgb.transpose(2,0,1)
+    paper = (r>235) & (g>218) & (b>182)
+    for rows,cols in ndimage.find_objects(ndimage.label(paper)[0]):
+        height, width = rows.stop-rows.start, cols.stop-cols.start
+        if (width < w*.25 or not 1.91 < width/height < 2.09 or
+                abs(cols.start+cols.stop-w) > .06*w or
+                abs(rows.start+rows.stop-1.16*h) > .14*h):
+            continue
+        dialog = np.asarray(Image.fromarray(rgb[rows,cols]).resize((780,390)))
+        ink = dialog.max(axis=2)<133
+        if (not _stall_word(ink[280:347,95:343], 'Cancel')
+                or not _stall_word(ink[280:347,467:599], 'Sell batch')):
+            continue
+        fill = dialog[278:342,460:671].astype(np.int16)
+        if (np.abs(fill-[176,218,204]).max(axis=2)<32).mean() < .58:
+            continue
+        if not _terms_match(terms, _sale_terms(ink[74:142],question=True)):
+            continue
+        # Hover scales and translates the whole prompt. Recheck the terms
+        # and require the pending click to remain well inside the Sell button.
+        if target is not None:
+            x = (target[0]-cols.start)*780/width
+            y = (target[1]-rows.start)*390/height
+            return target if 465 <= x <= 688 and 280 <= y <= 344 else None
+        return (cols.start + round(652*width/780), rows.start + round(312*height/390))
+    return None
+
+
+
+
+
 def stall_ui(rgb):
     h, w = rgb.shape[:2]
     r, g, b = rgb.transpose(2, 0, 1)
@@ -2157,24 +2253,39 @@ def stall_ui(rgb):
 
         selected = (_stall_word(ink[116:169, 21:154], 'YOURS') and
                     _stall_word(ink[115:168, 806:972], 'SELLING'))
-        # Locate Add all by its own text. An adjacent filter or an additional
+        # Locate Select all or Add all by its own text. An adjacent filter or an additional
         # inventory button can move the label inside the left column.
         add_all = None
+        add_label = 'Add all'
         if selected:
             band = ink[120:163]
             letters = ndimage.binary_closing(band.any(axis=0), np.ones(12, bool))
             for span, in ndimage.find_objects(ndimage.label(letters)[0]):
-                if not 340 <= span.start < 580 or not 51 <= span.stop-span.start <= 86:
+                length = span.stop-span.start
+                if not 340 <= span.start < 560 or not 51 <= length <= 101:
                     continue
-                if _stall_word(band[:, span], 'Add all'):
-                    center = (span.start+span.stop)//2
-                    # Require the space for the click inside the button's edge.
-                    rim = band[16:27].sum(axis=0) >= 5
-                    if (rim[center-85:center-63].any() and rim[center+64:center+85].any()
-                            and not rim[center+43:center+55].any()):
-                        add_all = point(center, 141)
-                        break
-        stock = selected and ink[200:344, 48:255].mean() > .01
+                label = 'Select all' if length >= 78 else 'Add all'
+                if not _stall_word(band[:,span], label):
+                    continue
+                center = (span.start+span.stop)//2
+                # Select all is wider than Add all. Check both button edges
+                # and keep the pointer off the letters, inside the right rim.
+                rim = band[16:27].sum(axis=0) >= 5
+                radius = 87 if label == 'Select all' else 71
+                if (rim[center-radius-9:center-radius+7].any() and
+                        band[:, center+radius-10:center+radius+12].sum() >= 12 and
+                        not rim[center+radius-32:center+radius-24].any()):
+                    add_all = point(center, 141)
+                    add_label = label
+                    break
+        # Protected cards can remain in YOURS when the selection control
+        # is disabled. Require the actual gray label, not just a missing one.
+        disabled = False
+        if selected and not add_all:
+            letters = panel[120:163, 411:533].max(axis=2)
+            disabled = ((letters < 120).sum() < 8 and
+                        any(_stall_word(letters < 194, word) for word in ('Select all','Add all')))
+        stock = selected and not disabled and ink[200:344, 48:255].mean() > .01
         batch = selected and ink[200:344, 833:1040].mean() > .01
         # Hovering over the button can hide the last word with the game cursor.
         take_back = batch and (_stall_word(ink[120:163, 1370:1550], 'Take all back') or
@@ -2193,12 +2304,13 @@ def stall_ui(rgb):
         if batch and header.sum() >= 25:
             names = np.packbits(ink[260:296, 840:1550]).tobytes()
             tray_id = (np.packbits(header).tobytes(), int.from_bytes(names, 'big'))
-        return {'tray_id': tray_id, 'x': point(1547, 56), 'tab': point(sell_tab, 57), 'scale': width / 1604,
-                'add': add_all,
+        terms = _sale_terms(button.max(axis=2)<133) if ready else None
+        return {'terms': terms, 'tray_id': tray_id, 'x': point(1547, 56), 'tab': point(sell_tab, 57), 'scale': width / 1604,
+                'add': add_all, 'add_label': add_label,
                 'sell': point(1194, 701) if selected else None,
                 'take_back': point(1460, 141) if take_back else None,
                 'selected': selected, 'ready': bool(ready),
-                'stock': bool(stock), 'batch': bool(batch)}
+                'stock': bool(stock), 'batch': bool(batch), 'disabled': bool(disabled)}
     return None
 
 
@@ -2226,10 +2338,12 @@ def travel_ui(rgb):
     labels, _ = ndimage.label(cream | gold | lucky)
     for ys, xs in ndimage.find_objects(labels):
         h, w = ys.stop - ys.start, xs.stop - xs.start
-        if h < 24 or not 4.5 < w / h < 11 or xs.start < h * 1.3:
+        if h < 24 or not 3.4 < w / h < 11 or xs.start < h * 1.3:
             continue
         plate = rgb[ys, xs.start - round(1.3 * h):xs.start].astype(np.int16)
         for name, (background, icon) in palettes.items():
+            if w <= 4.5 * h and name != 'Town':
+                continue
             if (np.abs(plate - background).max(axis=2) <= 16).mean() < .42:
                 continue
             if (np.abs(plate - icon).max(axis=2) <= 18).mean() > .025:
@@ -2241,7 +2355,17 @@ def travel_ui(rgb):
     height = round(float(np.median([ys.stop - ys.start for ys, _ in rows.values()])))
     right = max(xs.stop for _, xs in rows.values())
     top = min(ys.start for ys, _ in rows.values())
-    if ('Your house' not in rows and 'Town' in rows and rows['Town'][0].start == top
+    # The compact Travel panel shares its top row between Town and Your
+    # house. Its short Town row is only four times as wide as it is high.
+    split_town = False
+    if 'Town' in rows:
+        town_y, town_x = rows['Town']
+        if town_y.start == top and right-town_x.stop > height*1.9:
+            adjacent = rgb[town_y, town_x.stop:right].astype(np.int16)
+            house, home_icon = palettes['Your house']
+            split_town = ((np.abs(adjacent-house).max(axis=2) <= 16).mean() > .5 and
+                          (np.abs(adjacent-home_icon).max(axis=2) <= 18).mean() > .012)
+    if (not split_town and 'Your house' not in rows and 'Town' in rows and rows['Town'][0].start == top
             and max(xs.start for _,xs in rows.values())-min(xs.start for _,xs in rows.values()) < .2*height):
         # The cursor or hover styling can split the house row in the
         # single-column full-screen menu. Infer its top from the row spacing.
@@ -2276,7 +2400,8 @@ def travel_ui(rgb):
             continue
         # A hover halo can break the cream strip at the button's edge. Read
         # the full column width from the aligned plates before locating teal.
-        edge = max(col.stop for _, col in rows.values() if abs(col.start - xs.start) < h * .2)
+        edge = (xs.stop if name == 'Town' and split_town else
+                max(col.stop for _, col in rows.values() if abs(col.start - xs.start) < h * .2))
         left = edge - 2 * h
         button_area = rgb[ys, left:edge]
         r, g, b = button_area.transpose(2, 0, 1)
@@ -2580,6 +2705,20 @@ class Merchant:
         self.tray_id = None
         self.failure = None
 
+    def _park(self):
+        # SetCursorPos alone need not move Roblox's rendered cursor. Keep
+        # hover effects off Close, the tray and the confirmation text.
+        if not self.trip.active():
+            return
+        if not getattr(self.run, 'sale_recording', None):
+            self.run.center_pointer()
+            return
+        left, top, right, bottom = self.trip.box
+        self.run.move((left+right)//2, top + round((bottom-top)*.11))
+        if self.trip.active():
+            mouse(1,1,0,0,0)
+            self.run.stop.wait(.12)
+
     def _note(self, message, point=None):
         recorder = getattr(self.run, 'sale_recording', None)
         if recorder:
@@ -2615,28 +2754,33 @@ class Merchant:
         # Keep the cursor beyond the label used for the post-hover check.
         scale = panel['scale']
         offsets = {'tab': 68, 'add': 61, 'take_back': 74, 'sell': 260, 'x': 30}
+        if panel.get('add_label') == 'Select all':
+            offsets['add'] = 73
         target = point[0] + round(offsets[control] * scale), point[1]
 
         def still_valid(rgb):
             current = stall_ui(rgb)
             if not current or not current.get(control):
                 return False
-            if max(abs(a - b) for a, b in zip(current[control], point)) > 3:
+            tolerance = max(3, round(8 * scale)) if control == 'add' else 3
+            if max(abs(a - b) for a, b in zip(current[control], point)) > tolerance:
                 return False
             if control == 'sell':
                 return (current['selected'] and current['batch'] and current['ready']
                         and self._same_tray(current))
             if control == 'add':
-                return current['selected'] and current['stock'] and self._clear(current)
+                return (current['selected'] and current['stock'] and self._clear(current)
+                        and panel.get('add_label') == current.get('add_label'))
             if control == 'take_back':
                 return current['selected'] and current['batch'] and (
                     self.tray_id is None or self._same_tray(current))
             return control == 'x' or not current['selected']
 
         sent = self.trip.click_point(target, still_valid)
-        self._note(('Clicked ' if sent else 'Skipped ') + self.LABEL[control], target)
+        label = panel.get('add_label', 'Add all') if control == 'add' else self.LABEL[control]
+        self._note(('Clicked ' if sent else 'Skipped ') + label, target)
         if self.trip.active():
-            self.run.center_pointer()
+            self._park()
         return sent
 
     @staticmethod
@@ -2680,7 +2824,8 @@ class Merchant:
             if not panel['batch']:
                 if not panel['stock']:
                     return None
-                self.run.report(f'Fish stall · Add all ({attempt}/3)')
+                label = panel.get('add_label', 'Add all')
+                self.run.report(f'Fish stall · {label} ({attempt}/3)')
                 self.run.stop.wait(.18)
                 if self._click(panel, 'add'):
                     self.staged = True
@@ -2691,6 +2836,25 @@ class Merchant:
                 # Cards can arrive before the selling price and button.
                 return self._panel(lambda ui: ui['batch'] and ui['ready'], 4)
             panel = self._panel(lambda ui: True, 1)
+        return None
+
+    def _confirm(self, terms, point):
+        """Wait for the tray to clear. Never go back to Sell batch after this dialog."""
+        for attempt in range(1, self.LIMIT+1):
+            if not self.trip.active():
+                return None
+            self.run.report(f'Fish stall · Confirm sale ({attempt}/3)')
+            sent = self.trip.click_point(point, lambda rgb: sale_confirmation(rgb, terms, point) == point)
+            self._note('Clicked confirmation' if sent else 'Skipped confirmation', point)
+            if self.trip.active():
+                self._park()
+            clear = self._panel(self._clear, 2 if attempt < self.LIMIT else 5)
+            if clear:
+                self.run.stop.wait(.3)
+                return self._panel(self._clear, 1.5)
+            if not self.trip.active() or not self.trip.wait(
+                    lambda rgb: sale_confirmation(rgb, terms, point), .8):
+                break
         return None
 
     def _sell(self, panel):
@@ -2729,6 +2893,11 @@ class Merchant:
                 return False
 
             clear = self._panel(observe, 1.65 if attempt < self.LIMIT else 5)
+            if not clear and sent and self.trip.active():
+                terms = panel.get('terms')
+                confirm = sale_confirmation(self.run.capture(), terms)
+                if confirm:
+                    return self._confirm(terms, confirm)
             if changed and not clear:
                 clear = self._panel(self._clear, 3)
             if clear:
@@ -2744,7 +2913,7 @@ class Merchant:
         for _ in range(self.LIMIT):
             if not self.trip.active():
                 break
-            self.run.center_pointer()
+            self._park()
             panel = self._panel(lambda ui: ui['take_back'] or self._clear(ui), 1.2)
             if not panel:
                 continue
@@ -2761,7 +2930,7 @@ class Merchant:
         for _ in range(self.LIMIT):
             if not self.trip.active():
                 return False
-            self.run.center_pointer()
+            self._park()
             frame = self.run.capture()
             if has_shop_prompt(frame):
                 return True
@@ -2773,6 +2942,7 @@ class Merchant:
         return False
 
     def _batches(self, dry_run):
+        self._park()
         panel = self._open()
         if not panel:
             return self._fail('Could not recognize the open shop')
@@ -2786,12 +2956,12 @@ class Merchant:
                 if not panel:
                     break
                 if not panel['stock']:
-                    self.run.report('Fish stall · No fish left to sell')
+                    self.run.report('Fish stall · No eligible fish left to sell')
                     return True
             self.tray_id = None
             panel = self._stage(panel)
             if not panel:
-                return self._fail('Add all or tray price not confirmed')
+                return self._fail('Selection or tray price not confirmed')
             if dry_run:
                 self.run.report('Fish stall · Returning preview fish')
                 return True
@@ -2849,6 +3019,7 @@ class Trip:
     def __init__(self, run):
         self.run = run
         self.actions = []
+        self.traveled = False
         self.box = bounds(run.hwnd)
 
     def active(self):
@@ -2860,17 +3031,21 @@ class Trip:
         x,y = self.box[0]+point[0], self.box[1]+point[1]
         if not (self.box[0] <= x < self.box[2] and self.box[1] <= y < self.box[3]):
             return False
+        recording = getattr(self.run, 'sale_recording', None)
         self.run.move(x,y)
         if self.active():
             mouse(1,1,0,0,0)
-            self.run.stop.wait(.08)
+            self.run.stop.wait(.26 if recording else .12)
         if not self.active():
             return False
         hovered = self.run.capture()
         valid = verify(hovered)
+        # Let hover animation settle without sending an unverified click.
+        if not valid and self.active() and not self.run.stop.wait(.19) and self.active():
+            hovered = self.run.capture()
+            valid = verify(hovered)
         if not self.active():
             return False
-        recording = getattr(self.run, 'sale_recording', None)
         if recording and recording.in_shop:
             recording.observe(hovered, force=True)
         if not valid or not self.active():
@@ -2910,8 +3085,25 @@ class Trip:
         menu = travel_ui(frame)
         if not menu and rod_slot(frame) is not None:
             self.step('t',.08,False)
-            menu = self.wait(travel_ui,1.5)
-        return menu
+            self.run.stop.wait(.42)
+        return self.stable_map()
+
+    def stable_map(self, place=None):
+        # The menu scales up, overshoots, then settles. A recognizable row
+        # can move by a full button height before the pointer reaches it.
+        previous = None
+        since = 0
+        def settled(frame):
+            nonlocal previous, since
+            ui = travel_ui(frame)
+            if not ui or (place and place not in ui['places']):
+                previous = None
+                return None
+            now = time.monotonic()
+            if previous != ui:
+                previous, since = ui, now
+            return ui if now-since >= .16 else None
+        return self.wait(settled, 3)
 
     def go(self, place, menu=None):
         menu = menu or self.open_map()
@@ -2923,7 +3115,14 @@ class Trip:
             return p and max(abs(x-y) for x,y in zip(p, menu['places'][place])) <= 3
         self.run.report('Travel · '+place)
         if not self.click_point(menu['places'][place],verified):
-            return False
+            # No input was sent. Move clear and reacquire once.
+            if not self.active():
+                return False
+            self.run.center_pointer()
+            menu = self.stable_map(place)
+            if not menu or not self.click_point(menu['places'][place],verified):
+                return False
+        self.traveled = True
         self.run.stop.wait(1.9)
         if not self.wait(lambda rgb: rod_slot(rgb) is not None,5):
             return False
@@ -3895,7 +4094,7 @@ class Panel:
                   'Sell at 900 fish. Save the last 3 shop replays locally.')
         self._rect((LEFT,272,RIGHT,370),'#301921',10,'#532330')
         self._icon('info',LEFT+27,299,18,PINK)
-        self._text(LEFT+51,299,'Add all sells every eligible fish',15,PINK,'bold')
+        self._text(LEFT+51,299,'All eligible fish will be sold',15,PINK,'bold')
         self._text(LEFT+19,331,'This includes fish you owned before starting.',14,SOFT)
         self._text(LEFT+19,351,'Choose a return shore in Locations.',14,SOFT)
         self._rect((LEFT,384,RIGHT,454),CARD,10,EDGE)

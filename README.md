@@ -53,7 +53,7 @@ Simple leaves movement and camera controls alone. Press **F9** before changing a
 
 - **Auto sell is off by default.** Turning it on can permanently sell **every eligible fish**, including fish already in the bag. Protect anything you want to keep before enabling it.
 - The macro checks the bag before casting. It uses 900 fish as an early threshold, watches for a count that stops growing over five catches, and keeps a fallback catch counter. The threshold is not a measured inventory limit.
-- It normally travels to Ice Lake, verifies the shop, uses **Add all** and **Sell batch**, then returns to your chosen shore. **Current spot** returns to the area's usual shore after selling. Choose **Bay** for that side of the beach. If the tray state is uncertain, check the shop before restarting.
+- It normally travels to Ice Lake, verifies the shop, uses **Select all** (or **Add all**) and **Sell batch**, then returns to your chosen shore. **Current spot** returns to the area's usual shore after selling. Choose **Bay** for that side of the beach. If the tray state is uncertain, check the shop before restarting.
 - **Open crates** keeps the loop going through crate prompts. **Christmas mode** fishes during the first ten minutes of each hour and makes occasional standby casts.
 
 ### If the title screen returns
@@ -64,11 +64,11 @@ After Play, a named location sends you back to that shore. With **Current spot**
 
 ### Checking an auto sale
 
-If **Add all** or **Sell batch** misses a click, the macro checks the shop again before retrying. It makes up to three attempts per button. A second Sell click requires an unchanged tray header, matching first-row names and an enabled button. If the tray changes unexpectedly, the macro stops and shows the last step in **Activity**.
+If a shop button misses a click, the macro checks the shop again before retrying. It makes up to three attempts per button. A second Sell click requires an unchanged tray header, matching first-row names and an enabled button. When the shop asks for confirmation, the macro checks the fish count and price against the tray and verifies the Sell button after the hover animation. If the tray changes unexpectedly, the macro stops and shows the last step in **Activity**.
 
-With Auto sell enabled, the app saves a local event log for each sale attempt. It takes snapshots of the visible game area during the final approach to the counter and the shop interaction. Keep Roblox unobstructed. Overlays, chat and player names visible there may be included. No replay is uploaded. Simple mode and ordinary fishing do not record replays.
+With Auto sell enabled, the app saves a local event log for each sale attempt. It takes snapshots of the visible game area during the sale trip, from the Travel check through the shop interaction. Keep Roblox unobstructed. Overlays, chat and player names visible there may be included. No replay is uploaded. Simple mode and ordinary fishing do not record replays.
 
-Open **Activity → Sale replays**, open the newest dated folder and double-click **index.html**. Use **Previous** and **Next** to check the click positions and the game's response. An attempt that stops before reaching the counter may have only an event log.
+Open **Activity → Sale replays**, open the newest dated folder and double-click **index.html**. Use **Previous** and **Next** to check the click positions and the game's response. An attempt interrupted before the first game frame may have only an event log.
 
 The app keeps the last three attempts, with up to 240 images per attempt. To remove a recording, delete its dated folder. You can also remove the entire Sales folder after closing the app.
 

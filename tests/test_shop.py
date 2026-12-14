@@ -274,6 +274,85 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(files, [e["frame"] for e in events if "frame" in e])
 
 
+class UpdatedShopTests(unittest.TestCase):
+    def test_compact_map_has_split_top_row(self):
+        # The short Town card and the neighboring House card share one row.
+        rgb = np.zeros((740, 1200, 3), dtype=np.uint8)
+        for i, (base, icon) in enumerate([
+                ((232,194,122), (192,86,47)), ((127,176,105), (62,125,70)),
+                ((143,163,122), (107,127,58)), ((191,227,242), (79,134,184))]):
+            y = 180+i*88
+            edge = 630 if not i else 910
+            rgb[y:y+80,206:310] = base
+            rgb[y+25:y+55,235:274] = icon
+            rgb[y:y+80,310:edge] = (247,214,150) if i == 2 else (250,241,219)
+            if i != 2:
+                rgb[y+12:y+68,edge-102:edge-10] = (42,127,127)
+                rgb[y+31:y+49,edge-72:edge-40] = (251,251,248)
+        rgb[180:260,634:910] = (214,160,112)
+        rgb[204:234,665:690] = (150,90,45)
+        rgb[100:152,865:917] = (250,241,219)
+        rgb[102:150,867:915] = 0
+        menu = macro["travel_ui"](rgb)
+        self.assertIsNotNone(menu)
+        self.assertEqual(menu["current"], "The marsh")
+        self.assertEqual(menu["places"]["Town"], (574,220))
+        self.assertEqual(menu["places"]["Ice lake"], (854,484))
+
+    def test_wait_for_map_to_stop_moving(self):
+        trip = Shop()
+        menus = [{"places": {"Ice lake": (1244,y)}} for y in (696,729,800,800,800)]
+        trip.run.capture = Mock(side_effect=menus)
+        clock = SimpleNamespace(monotonic=lambda: trip.now)
+        with patch.dict(env, travel_ui=lambda frame: frame, time=clock):
+            self.assertEqual(trip.stable_map("Ice lake"), menus[-1])
+        self.assertEqual(trip.run.capture.call_count, 5)
+
+    def test_confirmation_retry_does_not_restage_fish(self):
+        for dropped in (0,1,2,3):
+            with self.subTest(dropped=dropped):
+                trip = Shop()
+                trip.open = trip.selected = True
+                trip.tray = (b"fish", 12)
+                panel = trip.capture()
+                panel["terms"] = "original"
+                merchant = Merchant(trip)
+                dialog = "confirmation"
+                def click(point, verify):
+                    if "sell" not in trip.actions:
+                        self.assertTrue(verify(panel))
+                        trip.actions.append("sell")
+                    else:
+                        self.assertTrue(verify(dialog))
+                        trip.actions.append("confirm")
+                        if trip.actions.count("confirm") > dropped:
+                            trip.tray = None
+                    return True
+                def confirm(frame, terms, point=None):
+                    if frame == dialog and terms == "original":
+                        return (1222,743)
+                trip.run.capture = lambda: dialog if trip.actions and trip.tray else trip.capture()
+                trip.click_point = click
+                clock = SimpleNamespace(monotonic=lambda: trip.now)
+                with patch.dict(env, time=clock, sale_confirmation=confirm,
+                                stall_ui=lambda f: f if isinstance(f,dict) else None):
+                    result = merchant._sell(panel)
+                self.assertEqual(bool(result), dropped<3)
+                self.assertEqual(trip.actions, ["sell"]+["confirm"]*min(3, dropped+1))
+
+    def test_reject_unmatched_confirmation_terms(self):
+        number = np.ones((16,12), bool)
+        zero = np.zeros_like(number)
+        original = (2, [number, zero, number, None, zero])
+        matches = macro["_terms_match"]
+        self.assertTrue(matches(original,original))
+        self.assertFalse(matches(None,original))
+        self.assertFalse(matches(original,(1,original[1])))
+        self.assertFalse(matches(original,(2,[number,number,number,None,zero])))
+        self.assertFalse(matches(original,(2,[number,zero,number,None,number])))
+        self.assertFalse(matches(original,(2,[number,zero,number,number,zero])))
+
+
 class HudTests(unittest.TestCase):
     def test_only_mask_visible_player_list(self):
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)

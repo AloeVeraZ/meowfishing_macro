@@ -92,6 +92,20 @@ class RouteTests(unittest.TestCase):
         run.capture.side_effect = [run.capture.return_value] * 50
         return run
 
+    def test_marsh_roof_does_not_join_hotbar_slots(self):
+        # Reproduce the alignment where the roof fills the exact gap between
+        # rod and basket with a dark brown that is brighter in red than green.
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        frame[944:949, 714:1071] = (42, 34, 48)
+        frame[944:949, 1097:1206] = (42, 34, 48)
+        frame[944:949, 1071:1097] = (46, 45, 43)
+        self.assertIsNone(macro["rod_slot"](frame))
+        for color, equipped in [((201, 121, 138), True), ((251, 244, 226), False)]:
+            with self.subTest(equipped=equipped):
+                frame[949:960, 719:1066] = color
+                self.assertIs(macro["rod_slot"](frame), equipped)
+                self.assertEqual(macro["rod_slot"](frame, True), (1151, 944, 109))
+
     def test_failed_stow_cannot_block_recovery_forever(self):
         run = self.fishing_session()
         run.check_existing = False

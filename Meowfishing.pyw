@@ -664,9 +664,9 @@ def rod_slot(rgb, basket_box=False):
     area = rgb[top:, left:int(width * .88)]
     r, g, b = area.transpose(2, 0, 1)
     dark = (r >= 28) & (r <= 58) & (g >= 20) & (g <= 58) & (b >= 34) & (b <= 84)
-    # The hotbar border is plum. Ice lake water can be just as dark,
-    # but has a higher green than red component and joins both borders.
-    dark &= r > g
+    # Plum has both more red and more blue than green. Ice Lake water
+    # and the brown roof at Marsh spawn can otherwise join the two slots.
+    dark &= (r > g) & (b > g)
     for y in np.flatnonzero(dark.sum(axis=1) > height * .19):
         runs = np.flatnonzero(np.diff(np.r_[False, dark[y], False])).reshape(-1, 2)
         wide = [(x, end) for x, end in runs if end - x >= height * .045]
@@ -1857,8 +1857,12 @@ class FishingRun:
                             return False
                     bonus = luck_changed(self.cast_luck, luck_glyph(rgb))
                     error = np.abs(view - self.cast_scene).mean() if self.cast_scene is not None else None
-                    if elapsed >= .55 and bonus is True:
+                    if elapsed >= .55 and bonus is True and not boosted:
                         boosted = True
+                        # Slow bites at the Marsh can start at the 11 s cutoff.
+                        # Give a confirmed line one short grace period. An
+                        # unverified cast keeps its original deadline.
+                        deadline += 3.0
                     if not landed and (boosted or bobber is not None):
                         landed = True
                         self.report(self.prefix() + 'Line out · Waiting for a bite')

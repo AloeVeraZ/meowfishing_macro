@@ -56,6 +56,12 @@ Simple leaves movement and camera controls alone. Press **F9** before changing a
 - It normally travels to Ice Lake, verifies the shop, uses **Add all** and **Sell batch**, then returns to your chosen shore. **Current spot** returns to the area's usual shore after selling. Choose **Bay** for that side of the beach. If the tray state is uncertain, check the shop before restarting.
 - **Open crates** keeps the loop going through crate prompts. **Christmas mode** fishes during the first ten minutes of each hour and makes occasional standby casts.
 
+### If the title screen returns
+
+After at least one catch in an Advanced session, the macro checks for the game's title and **Play** button if the hotbar disappears. It verifies the screen again before clicking, tries at most twice and stops if the hotbar never returns. It never relaunches Roblox or clicks a Roblox disconnect prompt.
+
+After Play, a named location sends you back to that shore. With **Current spot**, a respawn can put you in a different area. The macro checks the Travel map and uses that area's usual shore. Choose **The marsh** in Locations if you want to return there even after a respawn. Simple mode never clicks Play. Title recovery has been tested on simulated layouts and still needs a live title-screen test.
+
 ### Checking an auto sale
 
 If **Add all** or **Sell batch** misses a click, the macro checks the shop again before retrying. It makes up to three attempts per button. A second Sell click requires an unchanged tray header, matching first-row names and an enabled button. If the tray changes unexpectedly, the macro stops and shows the last step in **Activity**.
@@ -79,4 +85,4 @@ The [running-baseline tag](https://github.com/AloeVeraZ/meowfishing_macro/tree/r
 
 [GitHub Actions](https://github.com/AloeVeraZ/meowfishing_macro/actions/workflows/install.yml) exercises native installs, panel rendering, mode selection and shoreline loading on all four targets. Those checks do not run Roblox. Live fishing was tested on Windows x64. Gameplay on Windows ARM64 and macOS still needs live testing.
 
-For maintainers, `python build_icons.py` compiles the SVG into PNG, ICNS and ICO resources using `resvg-py`. Running `python package.py v1.2.0` creates the universal launcher, application archive and checksums in `dist/`. Publish all three together under the matching tag. Update `setup.sha256` to the launcher's digest for the published-install check.
+For maintainers, `python build_icons.py` compiles the SVG into PNG, ICNS and ICO resources using `resvg-py`. Running `python package.py v1.2.1` creates the universal launcher, application archive and checksums in `dist/`. Publish all three together under the matching tag. Update `setup.sha256` to the launcher's digest for the published-install check.

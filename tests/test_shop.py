@@ -305,6 +305,102 @@ class HudTests(unittest.TestCase):
         self.assertIsNone(macro["_sell_tab_center"](ink))
 
 
+class TitleTests(unittest.TestCase):
+    @staticmethod
+    def title(label="Play"):
+        from PIL import ImageDraw, ImageFont
+        img = Image.new("RGB", (680, 383), (180, 199, 210))
+        draw = ImageDraw.Draw(img)
+        # Abstract test swatches for the two halves of the outlined title.
+        draw.rectangle((55, 65, 383, 109), (32, 19, 40))
+        draw.rectangle((60, 70, 190, 104), (255, 149, 70))
+        draw.rectangle((202, 70, 373, 104), (249, 249, 245))
+        draw.rectangle((110, 236, 348, 314), (253, 201, 130))
+        draw.rectangle((110, 271, 348, 314), (244, 165, 84))
+        draw.text((230, 276), label, (30, 24, 40), font=ImageFont.load_default(size=26), anchor="mm")
+        return img
+
+    def test_play_requires_all_anchors(self):
+        for w, h in [(1280,720), (1920,1080), (2560,1440)]:
+            frame = np.asarray(self.title().resize((w,h)))
+            self.assertEqual(macro["title_play_target"](frame), (round(.21*w),round(.72*h)))
+        for label in ("", "OK", "Back", "Sell", "Continue", "Pay", "Buy", "Retry", "Deny", "Okay"):
+            self.assertIsNone(macro["title_play_target"](np.asarray(self.title(label))))
+        for y0, y1 in [(0, 50), (55, 130), (236, 320)]:
+            frame = np.array(self.title())
+            frame[y0:y1] = 0
+            self.assertIsNone(macro["title_play_target"](frame))
+
+    def setUp(self):
+        run = self.run_state = macro["FishingRun"](1, (.5, .3), threading.Event(), Mock(), None)
+        run.stop.wait = Mock(return_value=False)
+        run.active = Mock(return_value=True)
+        run.center_pointer = Mock()
+        run.capture = Mock(return_value=np.asarray(self.title()))
+        run.caught = 30
+        run.sale_progress = 57
+
+    def test_play_requires_three_views_and_observes_cooldown(self):
+        run = self.run_state
+        point = macro["title_play_target"](run.capture())
+        self.assertIsNotNone(point)
+        trip = Mock()
+        trip.click_point.side_effect = lambda pt, verify: verify(run.capture())
+        with patch.dict(env, Trip=lambda _: trip):
+            self.assertFalse(run.resume_title(point))
+            self.assertTrue(run.respawning)
+            self.assertFalse(run.resume_title(point))
+            trip.click_point.assert_called_once()
+            run.last_play = -float("inf")
+            run.capture.return_value = np.zeros((720,1280,3), dtype=np.uint8)
+            self.assertFalse(run.resume_title(point))
+            trip.click_point.assert_called_once()
+
+    def test_no_title_recovery_before_fishing_or_in_simple(self):
+        run = self.run_state
+        for run.simple, run.caught in [(True, 1), (False, 0)]:
+            run.active.side_effect = [True, False]
+            run.recover_current_screen = Mock(return_value=True)
+            run.resume_title = Mock()
+            run.fish()
+            run.resume_title.assert_not_called()
+
+    def test_loading_timeout_never_clicks(self):
+        run = self.run_state
+        run.respawning = True
+        run.capture.return_value = np.zeros((360,640,3),dtype=np.uint8)
+        run.click = Mock()
+        self.assertTrue(run.fish())
+        run.click.assert_not_called()
+        run._report.assert_called_with("Stopped · No hotbar after Play")
+
+    def test_game_pointer_stays_clear_of_play_label(self):
+        image = np.array(self.title())
+        image[275:294, 142:160] = 0
+        self.assertIsNotNone(macro["title_play_target"](image))
+        run = self.run_state
+        run.click = Mock()
+        self.assertFalse(run.collect())
+        run.click.assert_not_called()
+
+    def test_after_play_reset_stale_targets_and_keep_counters(self):
+        run = self.run_state
+        for selection in ("Current spot", "The marsh"):
+            run.biome = selection
+            run.respawning = run.arrived = run.line_out = run.travel_started = True
+            run.last_target = run.last_bobber = (.6,.31)
+            trip = Mock()
+            trip.open_map.return_value = {"current": "Town"}
+            with patch.dict(env, Trip=lambda _: trip, rod_slot=lambda frame: False):
+                self.assertFalse(run.resume_after_play())
+            self.assertEqual(run.biome, "Town" if selection == "Current spot" else selection)
+            self.assertEqual(trip.open_map.call_count, int(selection == "Current spot"))
+            self.assertEqual((run.caught,run.sale_progress),(30,57))
+            self.assertFalse(run.respawning or run.arrived or run.line_out or run.travel_started)
+            self.assertIsNone(run.last_target)
+            self.assertIsNone(run.last_bobber)
+
+
 class RecoveryTests(unittest.TestCase):
     def test_saved_scene_without_target_reacquires_water(self):
         run = macro["FishingRun"](1, (.5, .3), threading.Event(), Mock(), None)

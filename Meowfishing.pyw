@@ -570,6 +570,59 @@ def catch_dialog(rgb):
     return False
 
 
+def title_play_target(rgb):
+    """Recognize the game's title screen only. Never handle Roblox system prompts."""
+    h, w = rgb.shape[:2]
+    if not 1.67 <= w / h <= 1.93:
+        return None
+    # Check the blue title backdrop before doing the more expensive matching.
+    sky = rgb[round(.04*h):round(.12*h):6, round(.20*w):round(.80*w):6]
+    if not sky.size or sky.min() < 135 or np.ptp(sky.astype(np.int16), axis=(0,1)).max() > 28:
+        return None
+    r, g, b = sky.mean(axis=(0, 1))
+    if not (145 < r < 218 and r + 4 < g < b + 2 and r + 12 < b < 247):
+        return None
+    image = np.asarray(Image.fromarray(rgb).resize((680, 383), Image.Resampling.BILINEAR))
+    dark = image.max(axis=2) < 105
+    # Separate the warm and white halves of the outlined title above the button.
+    text = image[55:128, 45:416].astype(np.int16)
+    red, green, blue = text.transpose(2, 0, 1)
+    warm = (red > 210) & (red > blue + 55) & (green > 95)
+    if (warm[:, :155].sum() < 850 or (text[:, 155:].min(axis=2) > 224).sum() < 1100
+            or dark[55:128, 45:416].sum() < 850):
+        return None
+    # A wide orange button, its two-tone fill, and the centered Play text.
+    pad = image[236:316, 105:355].astype(np.int16)
+    r, g, b = pad.transpose(2, 0, 1)
+    orange = (r > 206) & (g > 120) & (r > b + 55) & (g > b + 25)
+    if orange.mean() < .67 or g[14:30, 163:223].mean() < g[45:65, 163:223].mean() + 13:
+        return None
+    ink = dark[251:303, 171:288]
+    ys, xs = np.nonzero(ink)
+    if not 105 < len(xs) < 640:
+        return None
+    if not (34 < np.ptp(xs) < 63 and 20 < np.ptp(ys) < 39 and
+            abs(int(xs.min()) + int(xs.max()) - 118) < 15):
+        return None
+    word = ink[ys.min():ys.max()+1, xs.min():xs.max()+1]
+    # Verify the tall P stem, narrow lower-case l and descending y.
+    # An orange button with a short label such as Pay or Buy is insufficient.
+    spans = np.flatnonzero(np.diff(np.r_[False, word.any(axis=0), False])).reshape(-1,2)
+    if len(spans) not in (3,4):
+        return None
+    left, right = spans[1]
+    stroke = word[:, left:right]
+    bowl = word[:round(.76*len(word)), spans[0,1]//2:spans[0,1]]
+    if (not .26 <= left / word.shape[1] <= .43 or right-left > .15*word.shape[1]
+            or not stroke[:4].any() or stroke.sum(axis=0).max() < .59*len(word)
+            or word[:, :4].sum(axis=0).max() < .58*len(word)
+            or bowl[-4:].mean() > .20 or bowl[:len(bowl)//2].mean() < .09
+            or word[-3:, :word.shape[1]//2].any() or not word[-3:, -16:].any()):
+        return None
+    # Avoid covering the letters on the verification frame.
+    return round(w * .21), round(h * .72)
+
+
 def menu_close_button(rgb):
     """Find the circular X in the header of a large centered game menu."""
     h, w = rgb.shape[:2]
@@ -858,6 +911,9 @@ class FishingRun:
         self.caught = 0
         self.attempt = 0
         self.last_equip = -float('inf')
+        self.respawning = False
+        self.last_play = -float('inf')
+        self.play_attempts = 0
         self.confirmed_bite = None
         self.cast_scene = None
         self.pre_cast_bobbers = []
@@ -1091,7 +1147,7 @@ class FishingRun:
         trip = Trip(self)
         if self.biome == 'Current spot':
             menu = trip.open_map()
-            place = menu and menu.get('current')
+            place = menu.get('current') if menu else None
             if (place,False) not in ROUTES or not trip.back_to_game():
                 self.report('Stopped · Could not confirm the return area')
                 return True
@@ -1142,6 +1198,23 @@ class FishingRun:
         self.center_pointer()
         while self.active():
             frame = self.capture()
+            if not self.simple and self.caught and (self.respawning or rod_slot(frame) is None):
+                if self.respawning and rod_slot(frame) is not None:
+                    if self.resume_after_play():
+                        return True
+                    no_meter = 0
+                    continue
+                point = title_play_target(frame)
+                if point:
+                    if self.resume_title(point):
+                        return True
+                    continue
+                if self.respawning:
+                    if time.monotonic() - self.last_play > 45:
+                        self.report('Stopped · No hotbar after Play')
+                        return True
+                    self.stop.wait(.3)
+                    continue
             if self.recover_current_screen(frame):
                 self.line_out = False
                 self.retract_pending = self.verify_stowed = False
@@ -1243,6 +1316,56 @@ class FishingRun:
                 self.stop.wait(.18)
             if self.diagnostics and (self.caught >= 2 or self.attempt >= 4):
                 return True
+        return False
+
+    def resume_title(self, point):
+        """Only after a catch in this Advanced run, outside of a sale."""
+        if time.monotonic() - self.last_play < 12:
+            self.stop.wait(.4)
+            return False
+        if self.play_attempts >= 2:
+            self.report('Stopped · Play did not open the game')
+            return True
+        if self.stop.wait(.6) or not self.active():
+            return False
+        trip = Trip(self)
+        if title_play_target(self.capture()) != point or not trip.active():
+            return False
+        self.report('Title screen · Returning to the game')
+        self.last_play = time.monotonic()
+        self.play_attempts += 1
+        if trip.click_point(point, lambda rgb: title_play_target(rgb) == point):
+            self.respawning = True
+            if self.active():
+                self.center_pointer()
+            self.report('Waiting for the hotbar after Play')
+        return False
+
+    def resume_after_play(self):
+        # Play can put the character back at spawn. A cast that worked before
+        # the title screen is no longer useful. Keep the bag and catch counters.
+        if self.stop.wait(.6) or not self.active() or rod_slot(self.capture()) is None:
+            return False
+        if self.biome == 'Current spot':
+            trip = Trip(self)
+            menu = trip.open_map()
+            place = menu.get('current') if menu else None
+            if (place, False) not in ROUTES or not trip.back_to_game():
+                if not self.active():
+                    return False
+                self.report('Stopped · Could not verify the area after Play')
+                return True
+            self.biome, self.bay = place, False
+        self.release()
+        self.respawning = self.arrived = self.travel_started = False
+        self.route_phase = self.last_target = self.known_spot = None
+        self.confirmed_bite = self.last_bobber = self.cast_scene = self.cast_luck = None
+        self.check_existing = self.line_out = self.collect_pending = False
+        self.retract_pending = self.verify_stowed = False
+        self.steps = self.recovery_attempts = self.route_failures = self.route_recoveries = 0
+        self.stow_checks = self.play_attempts = 0
+        self.bag_checked = -1
+        self.report('Game resumed · Looking for the shore at ' + self.biome)
         return False
 
     def finish_bite(self, marker):
@@ -1865,7 +1988,7 @@ class FishingRun:
         while self.active():
             frame = self.capture()
             now = time.monotonic()
-            if rod_slot(frame) is None and self.close_menu(frame):
+            if rod_slot(frame) is None and (title_play_target(frame) or self.close_menu(frame)):
                 self.collect_pending = False
                 return False
             if crate_prompt(frame):
@@ -1886,7 +2009,8 @@ class FishingRun:
                     x0, y0, x1, y1 = bounds(self.hwnd)
                     self.move((x0 + x1) // 2, (y0 + y1) // 2)
                     check = self.capture()
-                    if self.active() and not crate_prompt(check) and (catch_dialog(check) or rod_slot(check) is None):
+                    if (self.active() and not crate_prompt(check) and not title_play_target(check)
+                            and (catch_dialog(check) or rod_slot(check) is None)):
                         self.save(frame, f'{self.attempt}-catch.png')
                         self.click(.06)
                     next_click = time.monotonic() + .75

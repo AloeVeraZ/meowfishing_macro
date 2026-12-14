@@ -46,7 +46,7 @@ exit /b 1
 
 def build(version):
     if not re.fullmatch(r'v\d+\.\d+\.\d+', version):
-        raise ValueError('Expected a tag like v1.4.0')
+        raise ValueError('Expected a tag like v1.4.1')
     source = Path(__file__).resolve().parent
     dist = source/'dist'
     dist.mkdir(exist_ok=True)

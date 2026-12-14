@@ -49,6 +49,8 @@ jobs:
           & $runtime.FullName -I -B tests/test_routes.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $runtime.FullName -I -B tests/test_bites.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $runtime.FullName -I -B tests/test_christmas.py
       - name: Install for macOS
         if: runner.os == 'macOS'
         run: |
@@ -67,3 +69,4 @@ jobs:
           "$res/python/bin/python3.12" -I -B tests/test_shop.py
           "$res/python/bin/python3.12" -I -B tests/test_routes.py
           "$res/python/bin/python3.12" -I -B tests/test_bites.py
+          "$res/python/bin/python3.12" -I -B tests/test_christmas.py

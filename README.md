@@ -49,6 +49,10 @@ The readable [setup script template](package.py) checks the downloaded package a
 
 Simple leaves movement and camera controls alone. Press **F9** before changing aim or modes. **Activity** shows recent events. Leave Roblox visible, focused and unobstructed. The app stops when the game closes and does not reconnect to a disconnected server.
 
+### Christmas mode
+
+In **Simple** or **Advanced**, open **Fishing** and turn on **Christmas mode**. The switch starts off, works during a run and keeps its setting when you switch modes. The macro fishes for the first ten minutes of each hour on your computer's clock. After that it makes a short standby cast every five minutes until the next hour. Turn it off to resume continuous fishing. Simple keeps your chosen spot and aim throughout.
+
 ### Bite prompts
 
 Both modes use the same detector on every rod. It looks for the exclamation stem above an ordinary dot, gear or charm. The detector uses the outline and position of the lower symbol instead of relying on a particular rod name or icon color. It checks for a second matching frame before hooking a visible prompt. If the camera shifts, it can use the line to find the prompt again.
@@ -58,7 +62,7 @@ Both modes use the same detector on every rod. It looks for the exclamation stem
 - **Auto sell is off by default.** Turning it on can permanently sell **every eligible fish**, including fish already in the bag. Protect anything you want to keep before enabling it.
 - The macro checks the bag before casting. It uses 900 fish as an early threshold, watches for a count that stops growing over five catches, and keeps a fallback catch counter. The threshold is not a measured inventory limit.
 - It normally travels to Ice Lake, verifies the shop, uses **Select all** (or **Add all**) and **Sell batch**, then returns to your chosen shore. **Current spot** returns to the area's usual shore after selling. Choose **Bay** for that side of the beach. If the tray state is uncertain, check the shop before restarting.
-- **Open crates** keeps the loop going through crate prompts. **Christmas mode** fishes during the first ten minutes of each hour and makes occasional standby casts.
+- **Open crates** keeps the loop going through crate prompts.
 
 ### If a route gets stuck
 
@@ -98,4 +102,4 @@ The [running-baseline tag](https://github.com/AloeVeraZ/meowfishing_macro/tree/r
 
 [GitHub Actions](https://github.com/AloeVeraZ/meowfishing_macro/actions/workflows/install.yml) exercises native installs, panel rendering, mode selection and shoreline loading on all four targets. Those checks do not run Roblox. Live fishing was tested on Windows x64. Gameplay on Windows ARM64 and macOS still needs live testing.
 
-For maintainers, `python build_icons.py` compiles the SVG into PNG, ICNS and ICO resources using `resvg-py`. Running `python package.py v1.4.0` creates the universal launcher, application archive and checksums in `dist/`. Publish all three together under the matching tag. Update `setup.sha256` to the launcher's digest for the published-install check.
+For maintainers, `python build_icons.py` compiles the SVG into PNG, ICNS and ICO resources using `resvg-py`. Running `python package.py v1.4.1` creates the universal launcher, application archive and checksums in `dist/`. Publish all three together under the matching tag. Update `setup.sha256` to the launcher's digest for the published-install check.

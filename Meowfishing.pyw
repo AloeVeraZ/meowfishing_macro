@@ -4316,9 +4316,8 @@ class Panel:
             self._text(LEFT+23,231,'Press F8 in Roblox to keep casting there.',15,SOFT)
             self._line([LEFT+23,259,RIGHT-23,259],LINE)
             self._text(LEFT+23,290,'Hook, reel and collect automatically.',15,PINK)
-            self._text(LEFT+5,363,'Your position and camera controls stay untouched.',14,SOFT)
-            self._text(LEFT+5,390,'Press F9 before picking a new spot.',14,MUTED)
-            self._text(LEFT+5,433,'Advanced adds travel, water targeting and selling.',14,MUTED)
+            self._text(LEFT+5,353,'You control movement and the camera. Press F9 to change spots.',14,SOFT)
+            self._christmas_row()
             return
         self._rect((LEFT,132,RIGHT,258),CARD,11,EDGE)
         self._row(164,'open_crates','Open crates','crate')
@@ -4330,9 +4329,12 @@ class Panel:
         self._text(LEFT+51,299,'All eligible fish will be sold',15,PINK,'bold')
         self._text(LEFT+19,331,'This includes fish you owned before starting.',14,SOFT)
         self._text(LEFT+19,351,'Choose a return shore in Locations.',14,SOFT)
+        self._christmas_row()
+
+    def _christmas_row(self):
         self._rect((LEFT,384,RIGHT,454),CARD,10,EDGE)
         self._row(419,'christmas','Christmas mode','snow',True,
-                  'Fish during the first 10 minutes of each hour.')
+                  'Fish the first 10 minutes each hour, then cast every 5 minutes.')
 
     def _locations(self):
         running = self.app.running
@@ -4553,8 +4555,7 @@ class App:
                 if .12 <= x <= .88 and .15 <= y <= .79:
                     aim = x,y
         self.stop.clear()
-        run = FishingRun(hwnd, aim, self.stop, self.events.put, self.diagnostics,
-                         self.christmas if advanced else None)
+        run = FishingRun(hwnd, aim, self.stop, self.events.put, self.diagnostics, self.christmas)
         run.simple = not advanced
         run.fullscreen = run.approach = run.auto_aim = advanced
         if advanced:

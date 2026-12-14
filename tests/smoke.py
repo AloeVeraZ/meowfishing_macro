@@ -46,10 +46,12 @@ class Checks(unittest.TestCase):
             self.assertTrue(dock.isValid())
         panel = app.panel
         self.assertNotIn('Locations', panel.targets)
+        self.assertFalse(app.get('christmas'))
+        panel.targets['christmas'][1]()
+        self.assertTrue(app.get('christmas'))
         self.assertFalse(app.get('auto_sell'))
         panel._mode(True)
         self.assertIn('auto_sell', panel.targets)
-        panel._toggle('christmas')
         self.assertTrue(app.christmas.is_set())
         panel._switch_tab('Locations')
         for location in m['BIOMES']:
@@ -80,7 +82,10 @@ class Checks(unittest.TestCase):
         self.assertTrue(app.run.simple)
         self.assertEqual(app.run.biome, 'Current spot')
         self.assertFalse(any([app.run.approach, app.run.auto_aim, app.run.auto_sell,
-                              app.run.fullscreen, app.run.christmas.is_set()]))
+                              app.run.fullscreen]))
+        self.assertTrue(app.run.christmas.is_set())
+        app.panel.targets['christmas'][1]()
+        self.assertFalse(app.run.christmas.is_set())
         app.halt()
         app.worker = None
 

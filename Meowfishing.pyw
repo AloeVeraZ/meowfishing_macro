@@ -504,10 +504,10 @@ def own_marker(markers, size, anchor):
 
 
 def reel_positions(rgb, width=None):
-    # width: full window width when rgb is only the left part of the window.
+    # A diagonal cast can move the meter to either side of the player.
     height = rgb.shape[0]
     width = width or rgb.shape[1]
-    left, right = int(width * .085), int(width * .58)
+    left, right = int(width * .085), min(rgb.shape[1], int(width * .915))
     # The reel follows the cat. A full overhead cast can push the red
     # bobber as far down as 92% of the client, well below the hotbar top.
     top, bottom = int(height * .02), height
@@ -870,7 +870,7 @@ class FishingRun:
         self.next_idle_cast = None
         self.retract_pending = False
         self.verify_stowed = False
-        self.stow_checks = 0
+        self.stow_checks = self.retrieval_failures = 0
         self.aim = aim
         self.default_aim = aim
         self.cast_luck = None
@@ -893,10 +893,12 @@ class FishingRun:
         self.fullscreen = True
         self.arrived = False
         self.route_failures = 0
-        # This guard belongs to the fishing session, not to individual
-        # Trip objects. Losing focus or retrying alignment cannot reset it.
+        # Keep the travel leg and budget across focus changes and Trip objects.
         self.travel_started = False
         self.route_recoveries = 0
+        self.recovery_pending = self.returning = False
+        self.unproductive_casts = 0
+        self.equip_failures = 0
         self.route_phase = None
         self.auto_sell = False
         self.sale_progress = self.retry_sale_at = 0
@@ -1071,10 +1073,25 @@ class FishingRun:
                         return
                     if self.fish():
                         return
-                except (OSError, RuntimeError) as error:
+                except Exception as error:
                     self.release()
-                    self.report(f'{error} · Retrying in 3 seconds')
-                    self.stop.wait(3)
+                    if self.sale_interrupted:
+                        self.report('Stopped · Check the shop before restarting')
+                        return
+                    if self.simple:
+                        if not isinstance(error, (OSError, RuntimeError)):
+                            raise
+                        self.report(f'{error} · Retrying in 3 seconds')
+                        self.stop.wait(3)
+                    elif self.stop.is_set() or not is_window(self.hwnd):
+                        break
+                    elif not self.active():
+                        continue
+                    elif not self.request_recovery(type(error).__name__):
+                        raise
+                    else:
+                        self.check_existing = True
+                        self.stop.wait(1.2)
             self.report('Stopped' if self.stop.is_set() else 'Stopped · Roblox closed')
         except Exception as error:
             # Leave a local source location if a future UI change trips a new path.
@@ -1093,27 +1110,54 @@ class FishingRun:
         finally:
             self.release()
 
+    def request_recovery(self, reason):
+        """Queue a verified reset. Only collecting a catch replenishes the budget."""
+        if self.simple or self.sale_interrupted or self.stop.is_set():
+            return False
+        self.release()
+        self.recovery_pending = False
+        if self.route_recoveries >= 2:
+            self.report('Stopped · ' + reason + ' after two route resets')
+            return False
+        self.route_recoveries += 1
+        self.recovery_pending = True
+        self.arrived = self.travel_started = False
+        self.route_phase = None
+        self.unproductive_casts = self.equip_failures = 0
+        self.recovery_attempts = self.steps = 0
+        via = 'The marsh' if self.biome == 'Town' else 'Town'
+        plan = 'Checking return area' if self.biome == 'Current spot' else 'Reset via ' + via
+        self.report(f'{reason} · {plan} ({self.route_recoveries}/2)')
+        return True
+
     def travel_to_water(self):
-        """Retry using local landmarks. Permit one Travel plan per recovery."""
-        if self.arrived:
-            self.route_recoveries += 1
-            if self.route_recoveries > 2:
-                self.report('Stopped · Casts keep missing at the selected shore')
-                return True
-        self.arrived = False
+        """A failed route may retry via a fresh, verified spawn."""
+        if self.simple or self.sale_interrupted or not self.active():
+            return False
+        if self.arrived and not self.request_recovery('Casts keep missing'):
+            return True
         trip = Trip(self)
+        if self.recovery_pending:
+            if not trip.reset_route():
+                if not self.active():
+                    return False
+                trip.back_to_game()
+                if not self.active():
+                    return False
+                self.stop.wait(2)
+                return not self.request_recovery('Could not verify Travel')
+            self.recovery_pending = self.returning = False
+            self.travel_started = True
+            self.route_phase = None
         target = trip.navigate(self.biome, self.bay)
         if not self.active():
             return False
         if target is None:
             self.route_failures += 1
-            if self.route_failures >= 3:
-                self.report('Stopped · Could not verify the shore at ' + self.biome)
-                return True
-            self.report('Looking again from here · Staying in this area')
-            self.stop.wait(1.3)
-            return False
+            return not self.request_recovery('Shore not verified')
         self.route_failures = self.recovery_attempts = self.steps = 0
+        self.line_out = self.retract_pending = self.verify_stowed = False
+        self.stow_checks = self.retrieval_failures = 0
         self.aim = self.default_aim = target
         self.last_target = self.known_spot = None
         self.confirmed_bite = self.cast_scene = self.last_bobber = None
@@ -1193,13 +1237,17 @@ class FishingRun:
         self.arrived = False
         self.travel_started = False
         self.route_phase = None
-        self.route_recoveries = self.route_failures = 0
+        self.recovery_pending = self.returning = False
+        self.route_failures = self.unproductive_casts = self.equip_failures = 0
         self.sale_interrupted = False
         self.check_existing = True
+        if not completed:
+            return not self.request_recovery('Seller route failed')
         return False
 
     def fish(self):
         no_meter = 0
+        missing_since = None
         self.center_pointer()
         while self.active():
             frame = self.capture()
@@ -1223,18 +1271,51 @@ class FishingRun:
             if self.recover_current_screen(frame):
                 self.line_out = False
                 self.retract_pending = self.verify_stowed = False
+                self.retrieval_failures = 0
+                missing_since = None
                 no_meter = 0
                 self.stop.wait(.02)
                 continue
+            if not self.simple and rod_slot(frame) is None:
+                # Unknown UI, loading screen or disconnected client. Never send
+                # gameplay inputs until controls are visible again.
+                if missing_since is None:
+                    missing_since = time.monotonic()
+                    self.report('Waiting for the fishing controls')
+                elif time.monotonic() - missing_since >= 30 and not self.recovery_pending:
+                    if not self.request_recovery('Fishing controls missing'):
+                        return True
+                    self.report('Recovery paused · Waiting for Roblox controls')
+                self.stop.wait(.25)
+                continue
+            missing_since = None
             if self.retract_pending:
                 self.retract_line(frame)
+                if not self.retract_pending:
+                    self.retrieval_failures = 0
+                elif not self.simple and self.retrieval_failures >= 2:
+                    self.line_out = self.retract_pending = self.verify_stowed = False
+                    self.retrieval_failures = 0
+                    if not self.request_recovery('Line would not retract'):
+                        return True
                 continue
             if self.christmas.is_set():
                 if self.wait_for_lights(frame):
                     continue
             else:
                 self.next_idle_cast = None
+            # Finish any visible reel, catch, crate or retrieval first. A failed
+            # equip can also require travel, but never press T on an unknown HUD.
+            if (self.recovery_pending and not self.line_out and not self.check_existing
+                    and rod_slot(frame) is not None):
+                no_meter = 0
+                if self.travel_to_water():
+                    return True
+                continue
             if not self.rod_ready(frame):
+                if not self.simple and self.equip_failures >= 5 and rod_slot(frame) is False:
+                    if not self.request_recovery('Rod did not equip'):
+                        return True
                 self.stop.wait(.25)
                 continue
             if self.check_existing:
@@ -1250,6 +1331,18 @@ class FishingRun:
                         continue
                 self.line_out = self.resume_line(frame)
             if not self.line_out:
+                # Count every unproductive cycle, including missing meters,
+                # timeouts, failed reels and missed result cards.
+                # Give Current spot one extra cast after re-equipping before
+                # giving up the user's exact position for the area's usual shore.
+                limit = 5 if self.biome == 'Current spot' else 4
+                if not self.simple and (self.recovery_pending or self.unproductive_casts >= limit):
+                    if not self.recovery_pending and not self.request_recovery('Repeated missed catches'):
+                        return True
+                    no_meter = 0
+                    if self.travel_to_water():
+                        return True
+                    continue
                 if self.auto_sell and self.bag_checked != self.caught:
                     count = bag_count(frame)
                     if count is not None:
@@ -1293,9 +1386,11 @@ class FishingRun:
                 if self.christmas.is_set() and time.localtime().tm_min >= 10:
                     self.retract_pending = meter_seen
                     continue
+                self.unproductive_casts += 1
                 if not meter_seen:
                     no_meter += 1
-                    if no_meter % 4 == 0 and rod_slot(self.capture()) is True:
+                    reset_every = 4 if self.simple or self.biome == 'Current spot' else 3
+                    if no_meter % reset_every == 0 and rod_slot(self.capture()) is True:
                         self.report('Checking rod · Resetting equipment')
                         self.key(0x31,0x02)
                         self.stop.wait(.4)
@@ -1367,8 +1462,10 @@ class FishingRun:
         self.confirmed_bite = self.last_bobber = self.cast_scene = self.cast_luck = None
         self.check_existing = self.line_out = self.collect_pending = False
         self.retract_pending = self.verify_stowed = False
-        self.steps = self.recovery_attempts = self.route_failures = self.route_recoveries = 0
-        self.stow_checks = self.play_attempts = 0
+        self.recovery_pending = self.returning = False
+        self.steps = self.recovery_attempts = self.route_failures = 0
+        self.unproductive_casts = self.equip_failures = 0
+        self.stow_checks = self.retrieval_failures = self.play_attempts = 0
         self.bag_checked = -1
         self.report('Game resumed · Looking for the shore at ' + self.biome)
         return False
@@ -1523,6 +1620,7 @@ class FishingRun:
                     # cast instead. The equip key is ignored with a line out.
                     self.verify_stowed = False
                     self.stow_checks = 0
+                    self.retrieval_failures += 1
                     return
                 self.report('Confirming retrieval · Putting rod away')
                 self.key(0x31, 0x02)
@@ -1568,12 +1666,14 @@ class FishingRun:
             self.report('Waiting for rod slot to appear')
             return False
         if slot:
+            self.equip_failures = 0
             return True
         self.line_out = False
         # A stowed rod cannot have a live line. Avoid adopting a neighbor's
         # float during the equip animation.
         self.check_existing = False
         if time.monotonic() - self.last_equip >= 1.2:
+            self.equip_failures += 1
             self.report('Equipping fishing rod')
             self.key(0x31, 0x02)
             self.last_equip = time.monotonic()
@@ -1926,9 +2026,7 @@ class FishingRun:
         notes = []
         end_frame = None
         x0, y0, x1, y1 = bounds(self.hwnd)
-        # The reel bar sits in the left 58% of the window; capturing only that
-        # part makes each control step faster.
-        with ScreenCapture((x0, y0, x0 + int((x1 - x0) * .6), y1)) as capture:
+        with ScreenCapture((x0, y0, x0 + int((x1 - x0) * .92), y1)) as capture:
             try:
                 while self.active() and time.monotonic() - started < 28:
                     frame = capture.read()
@@ -2033,6 +2131,7 @@ class FishingRun:
             return False
         self.collect_pending = False
         self.caught += 1
+        self.unproductive_casts = self.equip_failures = 0
         if self.arrived:
             self.travel_started = False
             self.route_phase = None
@@ -3187,6 +3286,42 @@ class Trip:
             self.step('t', .085, False)
         return bool(self.wait(lambda rgb: rod_slot(rgb) is not None, 2.2))
 
+    def reset_route(self):
+        """Read each landing from Travel. Never start walking on a stale Go click."""
+        run = self.run
+        menu = self.open_map()
+        if not menu or not self.active():
+            return False
+        if run.biome == 'Current spot':
+            if (menu['current'], False) not in ROUTES:
+                return False
+            run.biome, run.bay = menu['current'], False
+        place = run.biome
+        via = 'The marsh' if place == 'Town' else 'Town'
+        # Focus may have changed immediately after sending the return click.
+        if not (run.returning and menu['current'] == place):
+            if menu['current'] != via:
+                if via not in menu['places'] or not self.go(via, menu) or not self.active():
+                    return False
+                run.report('Checking ' + via + ' · Waiting for Travel')
+                if run.stop.wait(4) or not self.active():
+                    return False
+                menu = self.open_map()
+            if not menu or menu['current'] != via or not self.active():
+                return False
+            if place not in menu['places']:
+                menu = self.stable_map(place)
+            if not menu or menu['current'] != via or not self.active():
+                return False
+            run.returning = True
+            if not self.go(place, menu) or not self.active() or run.stop.wait(.75):
+                return False
+            menu = self.open_map()
+        if not menu or menu['current'] != place or not self.active():
+            return False
+        run.report('Return verified · ' + ('Bay' if run.bay else place))
+        return self.back_to_game()
+
     def jump(self, place, menu=None):
         """One trip. If Go is disabled here, a single detour resets the spawn."""
         menu = menu or self.open_map()
@@ -3200,6 +3335,8 @@ class Trip:
             self.run.report('Waiting for Travel cooldown')
             self.run.stop.wait(4)
             menu = self.open_map()
+            if not menu or menu['current'] != via:
+                return False
         if menu and menu['current'] != place and place not in menu['places']:
             # Read a temporarily disabled Go button again without leaving
             # the map or selecting another destination.
@@ -3207,8 +3344,10 @@ class Trip:
                                           place in ui['places'] else None), 2.5)
         if not menu or place not in menu['places'] or not self.go(place,menu):
             return False
-        self.run.stop.wait(.72)
-        return self.active()
+        if self.run.stop.wait(.72) or not self.active():
+            return False
+        landed = self.open_map()
+        return bool(landed and landed['current'] == place and self.back_to_game())
 
     def locate(self, place, label=None):
         """Identify a spawn or the chosen bank, correcting camera yaw in place."""
@@ -3219,7 +3358,9 @@ class Trip:
             # Check the actual casting view before changing pitch or zoom.
             frame = self.run.capture()
             score, dx, dy = endpoint_offset(data['ready_'+label],frame)
-            if score >= .79 and max(abs(dx),abs(dy)) <= 3 and rod_slot(frame) is not None:
+            threshold = .67 if label == 'creeklocal' else .79
+            if (score >= threshold and max(abs(dx),abs(dy)) <= 3 and rod_slot(frame) is not None
+                    and (label != 'marshlocal2' or score >= endpoint_score(data[label], frame))):
                 return 'ready'
         self.step('zoom', -14, False)
         self.step('tilt', 22, False)
@@ -3276,14 +3417,14 @@ class Trip:
                 scans += 1
                 previous = None
                 continue
-            if abs(angle) <= (6 if kind == 'bank' else 1.65) and score >= .60:
-                self.pan_rate = rate
-                return kind
             if previous:
                 old, count = previous
                 delta = ((angle-old+180)%360-180) / count
-                if .25 < delta < 6:
+                if abs(count) >= 8 and .5 < delta < 5:
                     rate = delta
+            self.pan_rate = rate
+            if abs(angle) <= (6 if kind == 'bank' else 1.65) and score >= .60:
+                return kind
             count = max(-32,min(32,round(-angle/rate)))
             if not count:
                 return kind if score >= .60 and abs(angle) <= 2.5 else None
@@ -3298,6 +3439,18 @@ class Trip:
     def adjust_walk(self, landmark, frame):
         """Trim drift between legs, using a measured displacement only."""
         score, dx, dy = endpoint_offset(shore_data()[landmark], frame)
+        if landmark == 'fix22':
+            # The railing can stop a horizontal approach just outside the
+            # ramp. Move off the post before starting the diagonal crossing.
+            entry, ex, ey = endpoint_offset(shore_data()['creek_entrance'], frame)
+            if entry >= .62 and abs(ex) <= 3 and abs(ey) <= 2 and dx >= 3:
+                self.run.report('Clearing the Creek bridge railing')
+                self.step('s', .14, False)
+                self.step('a', .70, False)
+            elif score >= .48 and 3 <= dx <= 8 and abs(dy) <= 2:
+                self.run.report('Lining up on the Creek bridge')
+                self.step('a', min(.64, dx / 11), False)
+            return
         if score < .67 or max(abs(dx),abs(dy)) > 7:
             return
         for offset, minus, plus in ((dx,'a','d'),(dy,'w','s')):
@@ -3325,6 +3478,13 @@ class Trip:
         data = shore_data()
         score, dx, dy = endpoint_offset(data[label], frame)
         turn, quality = match_bank(data['bank_'+label], frame)
+        if label == 'beachlocal':
+            # The cliff casts a large shadow across the beach in the evening.
+            # Require both a nearby landmark and the correct facing.
+            shadow, sx, sy = endpoint_offset(data['beach_shadow'], frame)
+            if (shadow >= .59 and max(abs(sx),abs(sy)) <= 3
+                    and quality >= .48 and abs(turn) <= 9):
+                return True
         if score >= .70 and max(abs(dx),abs(dy)) <= 5:
             return True
         if quality >= .60 and abs(turn) <= 9:
@@ -3354,12 +3514,10 @@ class Trip:
                     run.travel_started = True
                     return None
                 menu = None
-            # Set before clicking Travel. A focus change, a failed camera
-            # check or a missed cast must not restart the detour.
-            run.travel_started = True
             if not here and not self.jump(place, menu):
                 self.back_to_game()
                 return None
+            run.travel_started = True
         elif not self.back_to_game():
             return None
         if not here:
@@ -3375,20 +3533,23 @@ class Trip:
         run.route_phase = (label,len(steps))
         run.report('Found ' + ('the bay' if bay else POOLS[place]))
         frame = run.capture()
-        if here != 'ready' and label == 'creeklocal':
-            self.step('pan', -32, False)
-            self.step('pan', -30, False)
-        if label == 'beachbay' and here not in ('bank','ready'):
-            # At this shore the bay is behind the spawn heading. Facing it
-            # keeps the bite marker below the quest bar on full-screen casts.
-            remaining = round(134 / getattr(self,'pan_rate',1.615))
-            while remaining > 0 and self.active():
-                self.step('pan',min(32,remaining),False)
-                remaining -= 32
+        if ((label == 'creeklocal' and here != 'ready') or
+                (label == 'beachbay' and here not in ('bank','ready'))):
+            degrees = -100 if label == 'creeklocal' else 134
+            remaining = round(degrees / getattr(self, 'pan_rate', 1.615))
+            while remaining and self.active():
+                chunk = max(-32, min(32, remaining))
+                self.step('pan', chunk, False)
+                remaining -= chunk
         if here != 'ready' and label in ('creeklocal','beachlocal','marshlocal2','beachbay'):
             self.step('tilt', -17, False)
         if not self.active():
             return None
+        if label == 'creeklocal' and here != 'ready':
+            score, dx, dy = endpoint_offset(shore_data()['ready_'+label], run.capture())
+            if score < .48 or max(abs(dx), abs(dy)) > 6:
+                run.report('Checking Creek · Casting view uncertain')
+                return None
         run.center_pointer()
         h, w = frame.shape[:2]
         x, y = aim
@@ -3434,7 +3595,7 @@ def shore_data():
 
 ROUTES = {
     ('Town', False): ([('d', 2.15)], 'pondtown', (.655, .44)),
-    ('Creek woods', False): ([('s', .45),('a',2.98),('wa',3.75),('a',1.13)], 'creeklocal', (.49,.31)),
+    ('Creek woods', False): ([('s', .57),('a',2.98),('wa',3.75),('a',1.13)], 'creeklocal', (.49,.31)),
     ('The marsh', False): ([('w', .35),('a',3.52)], 'marshlocal2', (.484,.265)),
     ('The beach', False): ([('w',.55),('a',.77)], 'beachlocal', (.468,.276)),
     ('The beach', True): ([('w',.52),('d',4.61),('s',1.08)], 'beachbay', (.506,.288)),
@@ -4124,8 +4285,8 @@ class Panel:
                 self._dot(right-22,y,3.5,ACCENT)
         self._rect((LEFT,330,RIGHT,454),CARD,10,EDGE)
         self._text(LEFT+19,358,'Automatic setup',15,PINK,'bold')
-        self._text(LEFT+19,389,'Roblox uses a 16:9 view. Aim and recovery run automatically.',14,SOFT)
-        self._text(LEFT+19,418,'Current spot returns to the area’s usual shore after selling.',14,MUTED)
+        self._text(LEFT+19,389,'Using a 16:9 view. Failed routes retry via Town up to twice.',14,SOFT)
+        self._text(LEFT+19,418,'Current spot uses the area’s usual shore after a reset or sale.',14,MUTED)
 
     def _replays(self):
         import os

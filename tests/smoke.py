@@ -30,7 +30,7 @@ class Checks(unittest.TestCase):
 
     def test_maps(self):
         digest = hashlib.sha256((root/'shorelines.npz').read_bytes()).hexdigest()
-        self.assertEqual(digest, 'e9d95a137b028360b9d113861e38da137823f09035530af765872798ce1ae3c2')
+        self.assertEqual(digest, '6739cb788eb5870189742a7d9af8ef229177337dd4aa25cd8590c1fe9d3680ad')
         data = m['shore_data']()
         for steps, label, aim in m['ROUTES'].values():
             self.assertIn('ready_'+label, data)

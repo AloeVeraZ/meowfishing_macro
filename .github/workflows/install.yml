@@ -45,6 +45,8 @@ jobs:
           & $runtime.FullName -I -B tests/smoke.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $runtime.FullName -I -B tests/test_shop.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $runtime.FullName -I -B tests/test_routes.py
       - name: Install for macOS
         if: runner.os == 'macOS'
         run: |
@@ -61,3 +63,4 @@ jobs:
           cmp sale_replay.html "$res/sale_replay.html"
           "$res/python/bin/python3.12" -I -B tests/smoke.py
           "$res/python/bin/python3.12" -I -B tests/test_shop.py
+          "$res/python/bin/python3.12" -I -B tests/test_routes.py

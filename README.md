@@ -56,6 +56,15 @@ Simple leaves movement and camera controls alone. Press **F9** before changing a
 - It normally travels to Ice Lake, verifies the shop, uses **Select all** (or **Add all**) and **Sell batch**, then returns to your chosen shore. **Current spot** returns to the area's usual shore after selling. Choose **Bay** for that side of the beach. If the tray state is uncertain, check the shop before restarting.
 - **Open crates** keeps the loop going through crate prompts. **Christmas mode** fishes during the first ten minutes of each hour and makes occasional standby casts.
 
+### If a route gets stuck
+
+Advanced mode reads the Travel map again after a teleport. If it loses the route, cannot equip the rod, encounters a fishing error or repeatedly fails to catch anything, it travels through **Town** and back to your selected shore. **Activity** shows each attempt. Two attempts are available between catches. If both fail, the macro stops so it won't teleport indefinitely.
+
+- **Creek woods** checks the bridge entrance before crossing. **Bay** uses The beach as its travel destination and walks to the Bay side.
+- When fishing in **Town**, the reset goes through The marsh because the game disables travel to your current location.
+- With **Current spot**, a reset first identifies the current area on Travel and returns to its usual shore. Choose a named location to guarantee the intended destination.
+- **F9** cancels recovery. Switching away from Roblox pauses input. Simple mode never travels. If a sale is interrupted with the tray open, check the shop before restarting.
+
 ### If the title screen returns
 
 After at least one catch in an Advanced session, the macro checks for the game's title and **Play** button if the hotbar disappears. It verifies the screen again before clicking, tries at most twice and stops if the hotbar never returns. It never relaunches Roblox or clicks a Roblox disconnect prompt.
@@ -85,4 +94,4 @@ The [running-baseline tag](https://github.com/AloeVeraZ/meowfishing_macro/tree/r
 
 [GitHub Actions](https://github.com/AloeVeraZ/meowfishing_macro/actions/workflows/install.yml) exercises native installs, panel rendering, mode selection and shoreline loading on all four targets. Those checks do not run Roblox. Live fishing was tested on Windows x64. Gameplay on Windows ARM64 and macOS still needs live testing.
 
-For maintainers, `python build_icons.py` compiles the SVG into PNG, ICNS and ICO resources using `resvg-py`. Running `python package.py v1.2.1` creates the universal launcher, application archive and checksums in `dist/`. Publish all three together under the matching tag. Update `setup.sha256` to the launcher's digest for the published-install check.
+For maintainers, `python build_icons.py` compiles the SVG into PNG, ICNS and ICO resources using `resvg-py`. Running `python package.py v1.3.0` creates the universal launcher, application archive and checksums in `dist/`. Publish all three together under the matching tag. Update `setup.sha256` to the launcher's digest for the published-install check.
